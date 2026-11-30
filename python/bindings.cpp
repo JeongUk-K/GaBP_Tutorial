@@ -1,3 +1,4 @@
+#include "factors/landmark_range_bearing_factor.h"
 #include "factors/range_bearing_factor.h"
 #include "factors/range_factor.h"
 #include "multirobot/MultiRobotGraph.h"
@@ -19,6 +20,7 @@ NB_MODULE(gabp, m) {
     nb::module_::import_("gsolver");
 
     using gsolver::FactorNodeBase;
+    using gsolver::LandmarkRangeBearingFactor;
     using gsolver::RangeBearingFactor;
     using gsolver::RangeFactor;
     using gsolver::SE3PoseVel;
@@ -38,6 +40,11 @@ NB_MODULE(gabp, m) {
                       const RangeBearingFactor::MatrixErrorDim&>(),
              "id"_a, "measurement"_a, "covariance"_a);
 
+    nb::class_<LandmarkRangeBearingFactor, FactorNodeBase>(m, "LandmarkRangeBearingFactor")
+        .def(nb::init<const std::string&, const Eigen::Vector2d&, const LandmarkRangeBearingFactor::VectorErrorDim&,
+                      const LandmarkRangeBearingFactor::MatrixErrorDim&>(),
+             "id"_a, "landmark_xy"_a, "measurement"_a, "covariance"_a);
+
     nb::class_<MultiRobotGraph>(m, "MultiRobotGraph")
         .def(nb::init<std::size_t>(), "robot_count"_a)
         .def("add_pose", &MultiRobotGraph::addPose, "robot"_a, "timestamp"_a, "pose"_a)
@@ -49,6 +56,8 @@ NB_MODULE(gabp, m) {
              "owner"_a, "factor"_a, "observer"_a, "target"_a)
         .def("add_factor", &MultiRobotGraph::addFactor<RangeBearingFactor, SE3PoseVel, SE3PoseVel>,
              "owner"_a, "factor"_a, "observer"_a, "target"_a)
+        .def("add_factor", &MultiRobotGraph::addFactor<LandmarkRangeBearingFactor, SE3PoseVel>,
+             "owner"_a, "factor"_a, "observer"_a)
         .def("iterate", &MultiRobotGraph::iterate, "message_weight"_a = 1.0)
         .def("prune_before", &MultiRobotGraph::pruneBefore, "cutoff"_a);
 }

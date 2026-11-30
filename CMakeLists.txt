@@ -13,6 +13,7 @@ add_subdirectory("${GSOLVER_SOURCE_DIR}" gsolver EXCLUDE_FROM_ALL)
 add_library(gabp_factors STATIC
     src/factors/range_factor.cpp
     src/factors/ramge_bearing_factor.cpp
+    src/factors/landmark_range_bearing_factor.cpp
 )
 target_compile_features(gabp_factors PUBLIC cxx_std_17)
 target_include_directories(gabp_factors

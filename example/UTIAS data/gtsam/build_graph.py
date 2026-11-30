@@ -19,10 +19,6 @@ def pose_key(robot_id, step):
     return gtsam.symbol("x", step * len(ROBOT_IDS) + robot_id - 1)
 
 
-def landmark_key(landmark_id):
-    return gtsam.symbol("l", landmark_id)
-
-
 def inverse_rotation(yaw):
     c, s = np.cos(yaw), np.sin(yaw)
     return np.array([[c, s], [-s, c]])
@@ -69,17 +65,20 @@ def odometry_factor(first_key, second_key, measurement, noise):
     return gtsam.CustomFactor(noise, [first_key, second_key], residual)
 
 
-def range_bearing_factor(observer_key, target_key, measurement, covariance):
+def range_bearing_factor(observer_key, target_key, measurement, covariance, *, landmark_xy=None):
     measured_range, measured_bearing = measurement
     noise = gtsam.noiseModel.Gaussian.Covariance(covariance)
+    keys = [observer_key] if target_key is None else [observer_key, target_key]
 
     def residual(_, values, jacobians):
-        observer, target = values.atVector(observer_key), values.atVector(target_key)
-        dx, dy = target[:2] - observer[:2]
+        observer = values.atVector(observer_key)
+        target_xy = landmark_xy if target_key is None else values.atVector(target_key)[:2]
+        dx, dy = target_xy - observer[:2]
         distance = np.hypot(dx, dy)
         if distance < 1e-9:
             if jacobians is not None:
-                jacobians[0], jacobians[1] = np.zeros((2, 3)), np.zeros((2, 3))
+                for index in range(len(keys)):
+                    jacobians[index] = np.zeros((2, 3))
             return np.zeros(2)
 
         if jacobians is not None:
@@ -90,11 +89,13 @@ def range_bearing_factor(observer_key, target_key, measurement, covariance):
             ])
             observer_jacobian = -target_jacobian
             observer_jacobian[1, 2] = -1.0
-            jacobians[0], jacobians[1] = observer_jacobian, target_jacobian
+            jacobians[0] = observer_jacobian
+            if target_key is not None:
+                jacobians[1] = target_jacobian
         bearing_error = wrap(np.arctan2(dy, dx) - observer[2] - measured_bearing)
         return np.array([distance - measured_range, bearing_error])
 
-    return gtsam.CustomFactor(noise, [observer_key, target_key], residual)
+    return gtsam.CustomFactor(noise, keys, residual)
 
 
 @dataclass
@@ -118,7 +119,6 @@ class StepFactors:
 class GraphBuilder:
     result: GraphResult
     data: UTIASData
-    landmark_priors: gtsam.NonlinearFactorGraph
     robot_prior_noise: gtsam.noiseModel.Gaussian
     odometry_noise: gtsam.noiseModel.Gaussian
     active_steps: deque[StepFactors] = field(default_factory=deque)
@@ -146,16 +146,16 @@ class GraphBuilder:
 
         for observation in self.data.observations[step]:
             subject = observation.subject
-            target = pose_key(subject, step) if subject in result.robot_states else landmark_key(subject)
+            target_key = pose_key(subject, step) if subject in result.robot_states else None
+            landmark_xy = result.landmarks[subject] if target_key is None else None
             measurements.add(range_bearing_factor(
-                pose_key(observation.robot_id, step), target, observation.measurement, observation.covariance,
+                pose_key(observation.robot_id, step), target_key, observation.measurement, observation.covariance,
+                landmark_xy=landmark_xy,
             ))
         self.active_steps.append(StepFactors(step, measurements, odometry))
 
-        graph = gtsam.NonlinearFactorGraph(self.landmark_priors)
+        graph = gtsam.NonlinearFactorGraph()
         values = gtsam.Values()
-        for landmark_id, pose in result.landmarks.items():
-            values.insert(landmark_key(landmark_id), pose)
         for active in self.active_steps:
             graph.push_back(active.measurements)
             if active.index > first_step:
@@ -167,22 +167,17 @@ class GraphBuilder:
     def store_estimate(self, values):
         result = self.result
         result.values = gtsam.Values(values)
-        for landmark_id in result.landmarks:
-            result.landmarks[landmark_id] = values.atVector(landmark_key(landmark_id))
         for active in self.active_steps:
             for robot_id, states in result.robot_states.items():
                 states[active.index] = values.atVector(pose_key(robot_id, active.index))
 
 
 def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
-                  robot_prior_covariance, landmark_prior_covariance, odometry_covariance,
+                  robot_prior_covariance, odometry_covariance,
                   robot_measurement_covariance, landmark_measurement_covariance):
-    """Prepare the same MRCLAM measurements as the GBP example."""
+    """Prepare the MRCLAM measurements and a fixed landmark map."""
     robot_prior_noise = gtsam.noiseModel.Gaussian.Covariance(
         checked_covariance(robot_prior_covariance, 3, "robot_prior_covariance")
-    )
-    landmark_prior_noise = gtsam.noiseModel.Gaussian.Covariance(
-        checked_covariance(landmark_prior_covariance, 3, "landmark_prior_covariance")
     )
     odometry_noise = gtsam.noiseModel.Gaussian.Covariance(
         checked_covariance(odometry_covariance, 3, "odometry_covariance")
@@ -192,12 +187,8 @@ def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
         robot_measurement_covariance=robot_measurement_covariance,
         landmark_measurement_covariance=landmark_measurement_covariance,
     )
-    landmarks = {int(subject): np.array([x, y, 0.0]) for subject, x, y, _, _ in data.landmark_rows}
-    landmark_priors = gtsam.NonlinearFactorGraph()
-    for landmark_id, pose in landmarks.items():
-        landmark_priors.add(prior_factor(landmark_key(landmark_id), pose, landmark_prior_noise))
     result = GraphResult(
         gtsam.NonlinearFactorGraph(), gtsam.Values(), data.timestamps,
-        {robot_id: [] for robot_id in data.robots}, landmarks, data.observation_counts,
+        {robot_id: [] for robot_id in data.robots}, data.landmarks, data.observation_counts,
     )
-    return GraphBuilder(result, data, landmark_priors, robot_prior_noise, odometry_noise)
+    return GraphBuilder(result, data, robot_prior_noise, odometry_noise)

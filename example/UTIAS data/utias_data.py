@@ -1,10 +1,59 @@
 from dataclasses import dataclass
 from pathlib import Path
+from xml.etree import ElementTree
 
 import numpy as np
 
 
 ROBOT_IDS = (1, 2, 3, 4, 5)
+
+
+def load_problem_parameters(path=Path(__file__).resolve().with_name("problem_param.xml")):
+    path = Path(path)
+    root = ElementTree.parse(path).getroot()
+
+    def number(name):
+        try:
+            return float(root.findtext(name, ""))
+        except ValueError as error:
+            raise ValueError(f"{path}: {name} must contain a number") from error
+
+    def covariance(name, axes):
+        element = root.find(name)
+        if element is None:
+            raise ValueError(f"{path}: missing {name}")
+        try:
+            std = np.array([float(element.attrib[axis]) for axis in axes])
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"{path}: {name} requires numeric attributes {', '.join(axes)}") from error
+        if not np.isfinite(std).all() or np.any(std <= 0):
+            raise ValueError(f"{path}: {name} standard deviations must be finite and positive")
+        std[-1] = np.deg2rad(std[-1])
+        return np.diag(np.square(std))
+
+    dataset_dir = root.findtext("dataset_dir", "").strip()
+    if not dataset_dir:
+        raise ValueError(f"{path}: missing dataset_dir")
+    window = number("window")
+    if not np.isfinite(window) or window <= 0:
+        raise ValueError(f"{path}: window must be finite and positive")
+
+    measurement_axes = ("range_m", "bearing_deg")
+    dataset_parameters = dict(
+        dataset_dir=(path.parent / dataset_dir).resolve(),
+        start_time=number("start_time"),
+        duration=number("duration"),
+        odom_dt=number("odom_dt"),
+        landmark_dt=number("landmark_dt"),
+        robot_measurement_covariance=covariance("robot_measurement_std", measurement_axes),
+        landmark_measurement_covariance=covariance("landmark_measurement_std", measurement_axes),
+    )
+    pose_axes = ("x_m", "y_m", "yaw_deg")
+    pose_covariances = dict(
+        robot_prior_covariance=covariance("robot_prior_std", pose_axes),
+        odometry_covariance=covariance("odometry_std", pose_axes),
+    )
+    return window, dataset_parameters, pose_covariances
 
 
 @dataclass
@@ -146,7 +195,7 @@ def prepare_observations(robots, landmarks, barcodes, timestamps, *, landmark_dt
 class UTIASData:
     timestamps: np.ndarray
     robots: dict[int, RobotData]
-    landmark_rows: np.ndarray
+    landmarks: dict[int, np.ndarray]
     observations: list[list[Observation]]
     observation_counts: dict[int, tuple[int, int]]
 
@@ -162,12 +211,13 @@ def load_dataset(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
     robots = {robot_id: load_robot_data(dataset_dir, robot_id) for robot_id in ROBOT_IDS}
     timestamps = pose_times(robots, start_time, duration, odom_dt)
     landmark_rows = read_table(dataset_dir / "Landmark_Groundtruth.dat", 5)
+    landmarks = {int(subject): np.array([x, y]) for subject, x, y, _, _ in landmark_rows}
     observations, counts = prepare_observations(
-        robots, {int(subject) for subject in landmark_rows[:, 0]},
+        robots, landmarks,
         read_table(dataset_dir / "Barcodes.dat", 2), timestamps,
         landmark_dt=landmark_dt, robot_covariance=robot_covariance, landmark_covariance=landmark_covariance,
     )
-    return UTIASData(timestamps, robots, landmark_rows, observations, counts)
+    return UTIASData(timestamps, robots, landmarks, observations, counts)
 
 
 def initial_pose(data, timestamp):
@@ -206,16 +256,15 @@ def quadratic_cost(residual, precision):
 class WindowCost:
     """Evaluate the active graph's planar objective at the reported pose estimates."""
 
-    def __init__(self, timestamps, robots, landmark_priors, observations, *,
-                 robot_prior_covariance, landmark_prior_covariance, odometry_covariance):
+    def __init__(self, timestamps, robots, landmarks, observations, *,
+                 robot_prior_covariance, odometry_covariance):
         robot_indices = {robot_id: index for index, robot_id in enumerate(robots)}
         subject_indices = robot_indices | {
-            landmark_id: len(robots) + index for index, landmark_id in enumerate(landmark_priors)
+            landmark_id: len(robots) + index for index, landmark_id in enumerate(landmarks)
         }
         self.robot_priors = np.array([planar_pose(initial_pose(robot, timestamps[0])) for robot in robots.values()])
-        self.landmark_priors = np.array(list(landmark_priors.values()))
+        self.landmarks = np.asarray(list(landmarks.values()), dtype=float).reshape(-1, 2)
         self.robot_precision = np.linalg.inv(robot_prior_covariance)
-        self.landmark_precision = np.linalg.inv(landmark_prior_covariance)
         self.odom_precision = np.linalg.inv(odometry_covariance)
         self.motions = np.zeros((len(timestamps), len(robots), 3))
         for step in range(1, len(timestamps)):
@@ -233,14 +282,14 @@ class WindowCost:
             np.array([item.covariance for _, item in selected]).reshape(-1, 2, 2)
         )
 
-    def evaluate(self, first, last, poses, landmarks):
+    def evaluate(self, first, last, poses):
         start, stop = self.offsets[first], self.offsets[last + 1]
-        factor_count = len(landmarks) + poses.shape[1] * (last - first + (first == 0)) + stop - start
-        if not np.isfinite(poses).all() or not np.isfinite(landmarks).all():
+        factor_count = poses.shape[1] * (last - first + (first == 0)) + stop - start
+        if not np.isfinite(poses).all():
             return np.nan, factor_count
 
         with np.errstate(over="ignore", invalid="ignore"):
-            cost = quadratic_cost(pose_error(landmarks, self.landmark_priors), self.landmark_precision)
+            cost = 0.0
             if first == 0:
                 cost += quadratic_cost(pose_error(poses[0], self.robot_priors), self.robot_precision)
 
@@ -253,10 +302,11 @@ class WindowCost:
 
             active = slice(start, stop)
             steps = self.observation_steps[active] - first
-            all_poses = np.concatenate((poses, np.broadcast_to(landmarks, (len(poses), *landmarks.shape))), axis=1)
+            landmarks = np.broadcast_to(self.landmarks, (len(poses), *self.landmarks.shape))
+            all_positions = np.concatenate((poses[..., :2], landmarks), axis=1)
             observer = poses[steps, self.observers[active]]
-            target = all_poses[steps, self.targets[active]]
-            dx, dy = (target[:, :2] - observer[:, :2]).T
+            target = all_positions[steps, self.targets[active]]
+            dx, dy = (target - observer[:, :2]).T
             distance = np.hypot(dx, dy)
             measurement = self.measurements[active]
             residual = np.column_stack((

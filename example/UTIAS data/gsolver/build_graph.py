@@ -1,3 +1,11 @@
+"""UTIAS 데이터로 GBP 팩터 그래프를 시각별로 구성한다.
+
+변수 노드 하나는 한 시각에서 한 로봇의 자세와 속도를 나타낸다.
+초기 자세 사전 제약과 고정 랜드마크 관측은 자세 노드 하나에 연결된다.
+오도메트리는 같은 로봇의 연속 자세 두 개를 연결하고,
+로봇 간 관측은 같은 시각의 서로 다른 로봇 자세 두 개를 연결한다.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -12,8 +20,9 @@ import gsolver
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utias_data import (
     ROBOT_IDS, Observation, RobotData, checked_covariance, initial_pose,
-    integrate_odometry, load_dataset, transform,
+    integrate_odometry, load_dataset,
 )
+
 
 
 @dataclass
@@ -21,7 +30,7 @@ class GraphResult:
     graph: gabp.MultiRobotGraph
     timestamps: np.ndarray
     robot_states: dict[int, list[gsolver.SE3PoseVel]]
-    landmarks: dict[int, gsolver.SE3PoseVel]
+    landmarks: dict[int, np.ndarray]
     observation_counts: dict[int, tuple[int, int]]
 
 
@@ -35,26 +44,69 @@ class GraphBuilder:
     odometry_covariance: np.ndarray
 
     def add_step(self, step, *, connect_odometry=True):
-        result = self.result
-        for robot_id, data in self.robots.items():
-            add_robot_pose(
-                result.graph, data, result.timestamps, step, result.robot_states[robot_id],
-                robot_id=robot_id, state_covariance=self.state_covariance,
-                prior_covariance=self.robot_prior_covariance, odometry_covariance=self.odometry_covariance,
-                connect_odometry=connect_odometry,
-            )
+        """현재 시각의 변수 노드를 등록한 뒤 팩터를 연결한다."""
+        motions = self._add_pose_variables(step)
+        self._add_pose_factors(step, motions, connect_odometry=connect_odometry)
+        self._add_observation_factors(step)
 
+    def _add_pose_variables(self, step):
+        """로봇마다 자세·속도 노드를 추가하고 적분한 오도메트리를 반환한다."""
+        result = self.result
+        timestamp = result.timestamps[step]
+        motions = {}
+        for robot_id, data in self.robots.items():
+            states = result.robot_states[robot_id]
+            # 첫 자세는 보간한 GT로 시작하고, 이후에는 직전 추정값에 오도메트리를 합성한다.
+            if step == 0:
+                pose = initial_pose(data, timestamp)
+            else:
+                motion = integrate_odometry(data.odometry, result.timestamps[step - 1], timestamp)
+                motions[robot_id] = motion
+                pose = states[-1].mu.pose @ motion
+
+            sample = np.searchsorted(data.odometry[:, 0], timestamp, side="right") - 1
+            speed, turn_rate = data.odometry[sample, 1:]
+            velocity = np.array([speed, 0.0, 0.0, 0.0, 0.0, turn_rate])
+            node = make_state(f"r{robot_id}_{step}", timestamp, pose, velocity, self.state_covariance)
+            result.graph.add_pose(ROBOT_IDS.index(robot_id), timestamp, node)
+            states.append(node)
+        return motions
+
+    def _add_pose_factors(self, step, motions, *, connect_odometry):
+        """첫 자세에 사전 제약을 걸고, 윈도 안의 연속 자세를 오도메트리로 연결한다."""
+        result = self.result
+        for robot_id, states in result.robot_states.items():
+            owner = ROBOT_IDS.index(robot_id)
+            current = states[step]
+            if step == 0:
+                prior = gsolver.SE3PoseVelPrior(
+                    f"prior_r{robot_id}", current.mu.pose, self.robot_prior_covariance,
+                )
+                result.graph.add_factor(owner, prior, current)
+            elif connect_odometry:
+                odometry = gsolver.SE3PoseVelPoseVel(
+                    f"odom_r{robot_id}_{step}", motions[robot_id], self.odometry_covariance,
+                )
+                result.graph.add_factor(owner, odometry, states[step - 1], current)
+
+    def _add_observation_factors(self, step):
+        """관측 대상이 로봇인지 랜드마크인지에 따라 팩터의 연결점을 정한다."""
+        result = self.result
         for observation in self.observations[step]:
             robot_id, subject = observation.robot_id, observation.subject
+            owner = ROBOT_IDS.index(robot_id)
             observer = result.robot_states[robot_id][step]
+            factor_id = f"rb_r{robot_id}_{observation.row}"
             if subject in result.robot_states:
                 target = result.robot_states[subject][step]
+                factor = gabp.RangeBearingFactor(factor_id, observation.measurement, observation.covariance)
+                result.graph.add_factor(owner, factor, observer, target)
             else:
-                target = result.landmarks[subject]
-            factor = gabp.RangeBearingFactor(
-                f"rb_r{robot_id}_{observation.row}", observation.measurement, observation.covariance,
-            )
-            result.graph.add_factor(ROBOT_IDS.index(robot_id), factor, observer, target)
+                # 알려진 랜드마크 좌표는 팩터의 상수로 넘긴다.
+                factor = gabp.LandmarkRangeBearingFactor(
+                    factor_id, result.landmarks[subject], observation.measurement, observation.covariance,
+                )
+                result.graph.add_factor(owner, factor, observer)
 
 
 def make_state(node_id, timestamp, pose, velocity, covariance):
@@ -64,51 +116,12 @@ def make_state(node_id, timestamp, pose, velocity, covariance):
     return gsolver.SE3PoseVel(node_id, state, covariance, timestamp)
 
 
-def add_robot_pose(graph, data, timestamps, step, states, *, robot_id, state_covariance, prior_covariance,
-                   odometry_covariance, connect_odometry):
-    graph_index = ROBOT_IDS.index(robot_id)
-    timestamp = timestamps[step]
-    if step:
-        motion = integrate_odometry(data.odometry, timestamps[step - 1], timestamp)
-        pose = states[-1].mu.pose @ motion
-    else:
-        pose = initial_pose(data, timestamp)
-
-    sample = np.searchsorted(data.odometry[:, 0], timestamp, side="right") - 1
-    speed, turn_rate = data.odometry[sample, 1:]
-    velocity = np.array([speed, 0.0, 0.0, 0.0, 0.0, turn_rate])
-    node = make_state(f"r{robot_id}_{step}", timestamp, pose, velocity, state_covariance)
-    graph.add_pose(graph_index, timestamp, node)
-    if step == 0:
-        factor = gsolver.SE3PoseVelPrior(f"prior_r{robot_id}", pose, prior_covariance)
-        graph.add_factor(graph_index, factor, node)
-    elif connect_odometry:
-        factor = gsolver.SE3PoseVelPoseVel(f"odom_r{robot_id}_{step}", motion, odometry_covariance)
-        graph.add_factor(graph_index, factor, states[-1], node)
-    states.append(node)
-
-
-def add_landmark_graph(graph, rows, timestamp, state_covariance, prior_covariance):
-    map_graph = len(ROBOT_IDS)
-    landmarks = {}
-    for subject, x, y, _, _ in rows:
-        landmark_id = int(subject)
-        pose = transform(x, y, 0.0)
-        node = make_state(f"landmark_{landmark_id}", timestamp, pose, np.zeros(6), state_covariance)
-        graph.add_pose(map_graph, timestamp, node)
-        factor = gsolver.SE3PoseVelPrior(f"prior_landmark_{landmark_id}", pose, prior_covariance)
-        graph.add_factor(map_graph, factor, node)
-        landmarks[landmark_id] = node
-    return landmarks
-
-
 def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
-                  state_covariance, robot_prior_covariance, landmark_prior_covariance, odometry_covariance,
+                  state_covariance, robot_prior_covariance, odometry_covariance,
                   robot_measurement_covariance, landmark_measurement_covariance):
-    """Load MRCLAM data and prepare observations for incremental graph construction."""
+    """MRCLAM 데이터를 읽고 시각별로 그래프를 구성할 빌더를 준비한다."""
     state_covariance = checked_covariance(state_covariance, 12, "state_covariance")
     robot_prior_covariance = checked_covariance(robot_prior_covariance, 6, "robot_prior_covariance")
-    landmark_prior_covariance = checked_covariance(landmark_prior_covariance, 6, "landmark_prior_covariance")
     odometry_covariance = checked_covariance(odometry_covariance, 6, "odometry_covariance")
 
     data = load_dataset(
@@ -116,13 +129,9 @@ def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
         robot_measurement_covariance=robot_measurement_covariance,
         landmark_measurement_covariance=landmark_measurement_covariance,
     )
-    graph = gabp.MultiRobotGraph(len(ROBOT_IDS) + 1)
-    # Keep static landmark nodes inside every window by assigning the last timestamp.
-    landmarks = add_landmark_graph(
-        graph, data.landmark_rows, data.timestamps[-1], state_covariance, landmark_prior_covariance,
-    )
+    graph = gabp.MultiRobotGraph(len(ROBOT_IDS))
     result = GraphResult(
-        graph, data.timestamps, {robot_id: [] for robot_id in data.robots}, landmarks, data.observation_counts,
+        graph, data.timestamps, {robot_id: [] for robot_id in data.robots}, data.landmarks, data.observation_counts,
     )
     return GraphBuilder(
         result, data.robots, data.observations, state_covariance, robot_prior_covariance, odometry_covariance,
@@ -130,7 +139,7 @@ def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
 
 
 def build_graph(dataset_dir, **parameters):
-    """Build all robot poses and factors for a batch run."""
+    """배치 실행에 사용할 전체 로봇 변수 노드와 팩터를 구성한다."""
     builder = prepare_graph(dataset_dir, **parameters)
     for step in range(len(builder.result.timestamps)):
         builder.add_step(step)

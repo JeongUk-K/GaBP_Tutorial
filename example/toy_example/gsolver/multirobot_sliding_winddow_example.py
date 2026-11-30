@@ -45,6 +45,7 @@ RANGE_BEARING_COVARIANCE = np.diag([0.1**2, np.deg2rad(3.0)**2])
 
 
 # Graph
+# Set reference data
 def reference_poses(timestamps):
     references = []
     for (x, y, yaw), speed, turn_rate in zip(ROBOT_START_POSES, FORWARD_SPEEDS, TURN_RATES):
@@ -60,7 +61,7 @@ def reference_poses(timestamps):
         ])
     return np.array(references)
 
-
+# build grah : 
 def build_graph(end_time):
     landmark_graph = len(ROBOT_START_POSES)
     graph = gabp.MultiRobotGraph(landmark_graph + 1)

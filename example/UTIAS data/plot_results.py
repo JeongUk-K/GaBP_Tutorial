@@ -1,103 +1,57 @@
-import csv
-from dataclasses import dataclass
-
 import numpy as np
 
-from utias_data import WindowCost, wrap
+from save_history import load_results, load_states
 
 
-@dataclass
-class Frame:
-    first: int
-    last: int
-    iteration: int
-    poses: np.ndarray
-    landmarks: np.ndarray
-    cost: float
-    factor_count: int
+ROBOT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#A35284", "#9D7600")
 
 
-class RunHistory:
-    def __init__(self, timestamps, robots, landmark_priors, observations, **covariances):
-        self.timestamps = timestamps
-        self.elapsed = timestamps - timestamps[0]
-        self.robot_ids = tuple(robots)
-        self.landmark_ids = tuple(landmark_priors)
-        self.landmark_priors = np.array(list(landmark_priors.values()))
-        ground_truth = []
-        for robot in robots.values():
-            time, x, y, yaw = robot.ground_truth.T
-            ground_truth.append(np.column_stack((
-                np.interp(timestamps, time, x),
-                np.interp(timestamps, time, y),
-                wrap(np.interp(timestamps, time, np.unwrap(yaw))),
-            )))
-        self.ground_truth = np.stack(ground_truth, axis=1)
-        self.final_poses = np.full_like(self.ground_truth, np.nan)
-        self.objective = WindowCost(timestamps, robots, landmark_priors, observations, **covariances)
-        self.frames = []
+def plot_trajectory(output_dir, *, solver):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
 
-    def record(self, first, last, iteration, read_pose, read_landmark):
-        poses = np.array([
-            [read_pose(robot_id, step) for robot_id in self.robot_ids]
-            for step in range(first, last + 1)
-        ])
-        poses[..., 2] = wrap(poses[..., 2])
-        landmarks = np.array([read_landmark(landmark_id) for landmark_id in self.landmark_ids])
-        landmarks[:, 2] = wrap(landmarks[:, 2])
-        cost, factor_count = self.objective.evaluate(first, last, poses, landmarks)
-        self.frames.append(Frame(first, last, iteration, poses, landmarks, cost, factor_count))
-        self.final_poses[first:last + 1] = poses
+    history = load_states(output_dir)
+    figure = Figure(figsize=(8, 6), dpi=160, facecolor="white")
+    FigureCanvasAgg(figure)
+    axis = figure.subplots()
+    figure.subplots_adjust(left=0.11, right=0.97, top=0.9, bottom=0.18)
+    figure.suptitle(f"{solver} · Final XY trajectories", fontsize=14, fontweight="bold")
+    axis.set(xlabel="x [m]", ylabel="y [m]", aspect="equal")
+    axis.set_axisbelow(True)
+    axis.grid(color="#E5E7EB", linewidth=0.7)
+    axis.margins(0.07)
 
-    def save(self, output_dir, *, solver, solve_iter, fps):
-        if not self.frames:
-            return
-        output_dir.mkdir(parents=True, exist_ok=True)
-        self.save_csv(output_dir)
-        plot_iterations(self, output_dir / "iterations.gif", solver=solver, solve_iter=solve_iter, fps=fps)
+    robot_lines = []
+    for index, (robot_id, color) in enumerate(zip(history.robot_ids, ROBOT_COLORS)):
+        axis.plot(*history.ground_truth[:, index, :2].T, "--", lw=2.1, color=color, alpha=0.55)
+        line, = axis.plot(*history.final_poses[:, index, :2].T, "-", lw=1.5, color=color,
+                          marker="o", markersize=3, markevery=[0, -1], label=f"R{robot_id}")
+        robot_lines.append(line)
 
-    def save_csv(self, output_dir):
-        final = self.frames[-1]
-        with (output_dir / "states.csv").open("w", newline="") as file:
-            writer = csv.writer(file)
-            writer.writerow((
-                "kind", "id", "pose_step", "timestamp_s", "elapsed_s",
-                "x_m", "y_m", "yaw_rad", "gt_x_m", "gt_y_m", "gt_yaw_rad",
-            ))
-            for step in range(final.last + 1):
-                for index, robot_id in enumerate(self.robot_ids):
-                    writer.writerow((
-                        "robot", robot_id, step, self.timestamps[step], self.elapsed[step],
-                        *self.final_poses[step, index], *self.ground_truth[step, index],
-                    ))
-            for landmark_id, estimate, prior in zip(self.landmark_ids, final.landmarks, self.landmark_priors):
-                writer.writerow(("landmark", landmark_id, "", "", "", *estimate, *prior))
-
-        with (output_dir / "cost.csv").open("w", newline="") as file:
-            writer = csv.writer(file)
-            writer.writerow((
-                "window_step", "start_step", "window_start_s", "window_end_s", "iteration", "factor_count", "cost",
-            ))
-            for frame in self.frames:
-                writer.writerow((
-                    frame.last, frame.first, self.elapsed[frame.first], self.elapsed[frame.last],
-                    frame.iteration, frame.factor_count, frame.cost,
-                ))
+    figure.legend(
+        handles=robot_lines + [
+            Line2D([], [], color="#374151", label="Estimate"),
+            Line2D([], [], color="#374151", ls="--", label="Ground truth"),
+        ],
+        loc="lower center", ncol=4, frameon=False, fontsize=9,
+    )
+    figure.savefig(output_dir / "trajectory.png")
 
 
-def plot_iterations(history, path, *, solver, solve_iter, fps):
+def plot_iterations(output_dir, *, solver, solve_iter, fps):
     from matplotlib.animation import PillowWriter
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
     from matplotlib.ticker import MaxNLocator
 
+    history = load_results(output_dir)
     figure = Figure(figsize=(8.4, 4.9), dpi=84, facecolor="white")
     FigureCanvasAgg(figure)
     map_ax, cost_ax = figure.subplots(1, 2, gridspec_kw={"width_ratios": [1.7, 1]})
     figure.subplots_adjust(left=0.09, bottom=0.19, right=0.97, top=0.83, wspace=0.38)
     title = figure.suptitle("", fontsize=12, y=0.96, fontweight="bold")
-    colors = ("#0072B2", "#D55E00", "#009E73", "#A35284", "#9D7600")
     map_ax.grid(color="#E5E7EB", linewidth=0.6)
     map_ax.set(xlabel="x [m]", ylabel="y [m]", aspect="equal")
     map_ax.set_axisbelow(True)
@@ -111,7 +65,7 @@ def plot_iterations(history, path, *, solver, solve_iter, fps):
     off_map = map_ax.text(0.02, 0.97, "", transform=map_ax.transAxes, va="top", color="#9A3412", fontsize=8)
 
     active, archived = [], []
-    for index, (robot_id, color) in enumerate(zip(history.robot_ids, colors)):
+    for index, (robot_id, color) in enumerate(zip(history.robot_ids, ROBOT_COLORS)):
         map_ax.plot(*history.ground_truth[:, index, :2].T, "--", lw=1.0, color=color, alpha=0.55)
         archived.append(map_ax.plot([], [], color=color, lw=1.0, alpha=0.28)[0])
         active.append(map_ax.plot([], [], ".-", lw=1.6, ms=4, color=color, label=f"R{robot_id}")[0])
@@ -136,7 +90,7 @@ def plot_iterations(history, path, *, solver, solve_iter, fps):
 
     writer = PillowWriter(fps=fps)
     last_step = None
-    with writer.saving(figure, str(path), dpi=figure.dpi):
+    with writer.saving(figure, str(output_dir / "iterations.gif"), dpi=figure.dpi):
         for frame in history.frames:
             if last_step != frame.last:
                 last_step = frame.last
@@ -162,7 +116,7 @@ def plot_iterations(history, path, *, solver, solve_iter, fps):
             cost = f"{frame.cost:.4g}" if np.isfinite(frame.cost) else "non-finite"
             cost_label.set_text(f"Cost {cost}")
             title.set_text(
-                f"{solver}   |   Window {frame.last + 1}/{len(history.timestamps)}"
+                f"{solver}   |   Window {frame.last + 1}/{len(history.elapsed)}"
                 f"   |   Iteration {frame.iteration}/{solve_iter}\n"
                 f"Active pose times {history.elapsed[frame.first]:g}–{history.elapsed[frame.last]:g} s"
             )

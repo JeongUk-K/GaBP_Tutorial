@@ -1,0 +1,201 @@
+import csv
+import json
+from argparse import ArgumentParser
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from utias_data import WindowCost, wrap
+
+
+@dataclass
+class Frame:
+    first: int
+    last: int
+    iteration: int
+    poses: np.ndarray
+    landmarks: np.ndarray
+    cost: float
+    factor_count: int
+
+
+class RunHistory:
+    def __init__(self, timestamps, robots, landmarks, observations, **covariances):
+        self.timestamps = timestamps
+        self.elapsed = timestamps - timestamps[0]
+        self.robot_ids = tuple(robots)
+        self.landmark_ids = tuple(landmarks)
+        landmark_xy = np.asarray(list(landmarks.values()), dtype=float).reshape(-1, 2)
+        # Keep the yaw column in the shared CSV format for landmark rows.
+        self.landmarks = np.column_stack((landmark_xy, np.zeros(len(landmark_xy))))
+        ground_truth = []
+        for robot in robots.values():
+            time, x, y, yaw = robot.ground_truth.T
+            ground_truth.append(np.column_stack((
+                np.interp(timestamps, time, x),
+                np.interp(timestamps, time, y),
+                wrap(np.interp(timestamps, time, np.unwrap(yaw))),
+            )))
+        self.ground_truth = np.stack(ground_truth, axis=1)
+        self.final_poses = np.full_like(self.ground_truth, np.nan)
+        self.objective = WindowCost(timestamps, robots, landmarks, observations, **covariances)
+        self.frames = []
+
+    def record(self, first, last, iteration, read_pose):
+        poses = np.array([
+            [read_pose(robot_id, step) for robot_id in self.robot_ids]
+            for step in range(first, last + 1)
+        ])
+        poses[..., 2] = wrap(poses[..., 2])
+        cost, factor_count = self.objective.evaluate(first, last, poses)
+        self.frames.append(Frame(first, last, iteration, poses, self.landmarks, cost, factor_count))
+        self.final_poses[first:last + 1] = poses
+
+
+def run_solver_cli(main):
+    parser = ArgumentParser()
+    parser.add_argument("--metrics-json", type=Path, help="Write run metrics to this JSON file.")
+    main(metrics_path=parser.parse_args().metrics_json)
+
+
+def print_run_summary(history, observation_counts, *, solver, window, solve_iter,
+                      solve_seconds, output_seconds, metrics_path=None):
+    final = history.frames[-1]
+    poses_added = final.last + 1
+    active_count = poses_added - final.first
+    odometry_count = sum(1 for frame in history.frames if frame.iteration == 0 and frame.last > frame.first)
+    error_xy = history.final_poses[:poses_added, :, :2] - history.ground_truth[:poses_added, :, :2]
+    squared_error = np.sum(error_xy**2, axis=-1)
+    rmse_by_robot = np.sqrt(np.mean(squared_error, axis=0))
+    final_window_cost = float(final.cost)
+    solve_ms_per_window = 1000 * solve_seconds / poses_added
+
+    print(f"MRCLAM  |  {solver}  |  {history.elapsed[final.last]:g} s"
+          f"  |  {window:g} s window  |  {solve_iter} iterations per window"
+          f"  |  {len(history.landmark_ids)} fixed landmarks")
+    print(f"{'Robot':>5} {'Poses added':>12} {'Active':>7} {'Odometry':>10}"
+          f" {'Robot obs.':>12} {'Landmark obs.':>15} {'XY RMSE (m)':>12}")
+    for robot_id, rmse in zip(history.robot_ids, rmse_by_robot):
+        robot_observations, landmark_observations = observation_counts[robot_id]
+        print(f"{robot_id:>5} {poses_added:>12} {active_count:>7} {odometry_count:>10}"
+              f" {robot_observations:>12} {landmark_observations:>15} {rmse:>12.3f}")
+    print(f"\n{'Final window cost':<34} {final_window_cost:>14.6g}")
+    print(f"{'Optimizer time (s)':<34} {solve_seconds:>14.3f}")
+    print(f"{'Optimizer time per window (ms)':<34} {solve_ms_per_window:>14.3f}")
+
+    if metrics_path is not None:
+        metrics = {
+            "window_count": poses_added,
+            "iterations_per_window": int(solve_iter),
+            "solve_seconds": solve_seconds,
+            "solve_ms_per_window": solve_ms_per_window,
+            "output_seconds": output_seconds,
+            "rmse_by_robot": dict(zip(history.robot_ids, rmse_by_robot.tolist())),
+            "rmse": float(np.sqrt(np.mean(squared_error))),
+            "final_window_cost": final_window_cost,
+        }
+        metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+
+
+def save_results_csv(history, output_dir):
+    if not history.frames:
+        return False
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "states.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow((
+            "kind", "id", "pose_step", "timestamp_s", "elapsed_s",
+            "x_m", "y_m", "yaw_rad", "gt_x_m", "gt_y_m", "gt_yaw_rad",
+        ))
+        # Keep the full reference trajectory available when a run ends early.
+        for step, (timestamp, elapsed) in enumerate(zip(history.timestamps, history.elapsed)):
+            for index, robot_id in enumerate(history.robot_ids):
+                writer.writerow((
+                    "robot", robot_id, step, timestamp, elapsed,
+                    *history.final_poses[step, index], *history.ground_truth[step, index],
+                ))
+        for landmark_id, landmark in zip(history.landmark_ids, history.landmarks):
+            writer.writerow(("landmark", landmark_id, "", "", "", *landmark, *landmark))
+
+    with (output_dir / "cost.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow((
+            "window_step", "start_step", "window_start_s", "window_end_s", "iteration", "factor_count", "cost",
+        ))
+        for frame in history.frames:
+            writer.writerow((
+                frame.last, frame.first, history.elapsed[frame.first], history.elapsed[frame.last],
+                frame.iteration, frame.factor_count, frame.cost,
+            ))
+
+    with (output_dir / "iteration_states.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(("window_step", "iteration", "kind", "id", "pose_step", "x_m", "y_m", "yaw_rad"))
+        for frame in history.frames:
+            for step, poses in enumerate(frame.poses, start=frame.first):
+                writer.writerows(
+                    (frame.last, frame.iteration, "robot", robot_id, step, *pose)
+                    for robot_id, pose in zip(history.robot_ids, poses)
+                )
+            writer.writerows(
+                (frame.last, frame.iteration, "landmark", landmark_id, "", *pose)
+                for landmark_id, pose in zip(history.landmark_ids, frame.landmarks)
+            )
+    return True
+
+
+@dataclass
+class PlotHistory:
+    elapsed: np.ndarray
+    robot_ids: tuple[int, ...]
+    ground_truth: np.ndarray
+    final_poses: np.ndarray
+    landmark_priors: np.ndarray
+    frames: list[Frame]
+
+
+def load_states(output_dir):
+    robot_rows, landmark_priors = [], []
+    with (output_dir / "states.csv").open(newline="") as file:
+        reader = csv.reader(file)
+        next(reader)
+        for kind, subject_id, step, _, elapsed, x, y, yaw, gt_x, gt_y, gt_yaw in reader:
+            if kind == "robot":
+                robot_rows.append((int(subject_id), int(step), float(elapsed), x, y, yaw, gt_x, gt_y, gt_yaw))
+            else:
+                landmark_priors.append((gt_x, gt_y, gt_yaw))
+
+    robot_ids = tuple(row[0] for row in robot_rows if row[1] == 0)
+    robot_count = len(robot_ids)
+    elapsed = np.array([row[2] for row in robot_rows[::robot_count]])
+    poses = np.array([row[3:] for row in robot_rows], dtype=float).reshape(len(elapsed), robot_count, 6)
+    landmarks = np.array(landmark_priors, dtype=float).reshape(-1, 3)
+    return PlotHistory(elapsed, robot_ids, poses[..., 3:], poses[..., :3], landmarks, [])
+
+
+def load_results(output_dir):
+    history = load_states(output_dir)
+    robot_count = len(history.robot_ids)
+    landmark_count = len(history.landmark_priors)
+
+    # Each cost row has one snapshot, with poses in step/robot order and landmarks last.
+    snapshots = np.loadtxt(output_dir / "iteration_states.csv", delimiter=",", skiprows=1, usecols=(5, 6, 7), ndmin=2)
+    offset = 0
+    with (output_dir / "cost.csv").open(newline="") as file:
+        for row in csv.DictReader(file):
+            first, last = int(row["start_step"]), int(row["window_step"])
+            pose_end = offset + (last - first + 1) * robot_count
+            frame_end = pose_end + landmark_count
+            if frame_end > len(snapshots):
+                raise ValueError("iteration_states.csv has fewer rows than expected from cost.csv")
+            history.frames.append(Frame(
+                first, last, int(row["iteration"]),
+                snapshots[offset:pose_end].reshape(-1, robot_count, 3), snapshots[pose_end:frame_end],
+                float(row["cost"]), int(row["factor_count"]),
+            ))
+            offset = frame_end
+    if offset != len(snapshots):
+        raise ValueError("iteration_states.csv has more rows than expected from cost.csv")
+    return history

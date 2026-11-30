@@ -81,8 +81,21 @@ OMP_NUM_THREADS=2 python "example/UTIAS data/gsolver/main.py"
 python "example/UTIAS data/gtsam/main.py"
 ```
 
-Edit the parameters at the top of each `main.py` to set `start_time`, `duration`, the sliding window length in seconds, the number of iterations per window, and the measurement covariances. `start_time` is an offset from the beginning of the common dataset interval, so `start_time + duration` must fit within 1487.796 seconds for Dataset 1. Each solver writes `iterations.gif`, `states.csv`, and `cost.csv` under its own `results/` directory.
-Use the same dataset interval, window length, and planar factor covariances in both scripts for a solver comparison.
+Both solvers read `example/UTIAS data/problem_param.xml` for the dataset, `start_time`, `duration`, sliding window length, sampling intervals (`odom_dt` and `landmark_dt`), and planar factor uncertainties. The XML expresses uncertainties as standard deviations in meters and degrees. `start_time` is an offset from the beginning of the common dataset interval, so `start_time + duration` must fit within 1487.796 seconds for Dataset 1. Edit the settings at the top of each `main.py` to tune its optimizer, including the number of iterations per window.
+
+The GTSAM example applies a fixed fraction of each Gauss-Newton step. Set `update_weight` at the top of its `main.py` to control that fraction. The default is `0.25`.
+
+Both solvers use the known XY coordinates in `Landmark_Groundtruth.dat` as a fixed map. Each landmark observation constrains a single robot pose.
+
+Both solvers print the same summary, including per-robot `XY RMSE (m)` calculated from the final estimates and reference trajectories. Each solver writes `states.csv` (final estimates and reference states), `cost.csv` (cost per iteration), and `iteration_states.csv` (estimates per iteration) under its own `results/` directory. The shared plotting functions generate `trajectory.png` for the full final XY trajectories and ground truth, and `iterations.gif` for the optimization history.
+
+Run both solvers sequentially and compare their overall and per-robot XY RMSE, final window cost, and timings.
+
+```sh
+OMP_NUM_THREADS=2 python "example/UTIAS data/comparision.py"
+```
+
+Overall RMSE pools all robot poses. Optimizer time covers only the iteration updates. Total runtime includes graph construction, history recording, CSV output, and plotting.
 
 The gsolver examples also include two synthetic runs.
 

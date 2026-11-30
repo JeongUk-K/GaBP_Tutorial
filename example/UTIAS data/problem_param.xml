@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<problem>
+    <!-- Relative dataset paths are resolved from this file. -->
+    <dataset_dir>../../dataset/MRCLAM1/MRCLAM_Dataset1</dataset_dir>
+
+    <!-- Times are in seconds. start_time is relative to the common data interval. -->
+    <start_time>150.0</start_time>
+    <duration>10.0</duration>
+    <window>30.0</window>
+    <odom_dt>0.1</odom_dt>
+    <landmark_dt>0.1</landmark_dt>
+
+    <!-- Standard deviations for diagonal factor covariances. -->
+    <robot_prior_std x_m="0.01" y_m="0.01" yaw_deg="0.5729577951308232" />
+    <odometry_std x_m="0.01" y_m="0.003" yaw_deg="2.0" />
+    <robot_measurement_std range_m="0.35" bearing_deg="2.0" />
+    <landmark_measurement_std range_m="0.35" bearing_deg="2.0" />
+</problem>
