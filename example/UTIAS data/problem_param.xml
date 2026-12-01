@@ -4,9 +4,9 @@
     <dataset_dir>../../dataset/MRCLAM1/MRCLAM_Dataset1</dataset_dir>
 
     <!-- Times are in seconds. start_time is relative to the common data interval. -->
-    <start_time>150.0</start_time>
+    <start_time>2.0</start_time>
     <duration>10.0</duration>
-    <window>30.0</window>
+    <window>10.0</window>
     <odom_dt>0.1</odom_dt>
     <landmark_dt>0.1</landmark_dt>
 

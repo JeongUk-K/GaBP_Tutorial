@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -5,39 +6,37 @@ import numpy as np
 import gabp
 import gsolver
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-# Parameters
-TIMESTAMPS = (0.0, 1.0, 2.0)
-ITERATIONS = 30
+from example.toy_example.geometry import odometry_motions, range_bearing, reference_poses, transform
+
+
+# 예제 설정
+TOTAL_TIME = 20.0
+TIME_STEP = 1.0
+TIMESTAMPS = np.arange(0.0, np.nextafter(TOTAL_TIME, np.inf), TIME_STEP)
+ITERATIONS = 1000
 GIF_PATH = Path(__file__).with_name("multirobot_iterations.gif")
 GIF_FPS = 4
 ELLIPSE_CONFIDENCE = 0.95
 
-# Each pose is (x, y, yaw), with yaw in radians.
-ROBOT_1_POSES = (
-    (0.0, 0.0, 0.00),
-    (1.0, 0.1, 0.15),
-    (2.0, 0.2, 0.20),
-)
-ROBOT_2_POSES = (
-    (0.0, 3.0, 0.10),
-    (1.0, 3.1, 0.12),
-    (2.0, 3.4, 0.22),
-)
-ROBOT_3_POSES = (
-    (3.0, 1.5, 2.20),
-    (2.5, 2.0, 2.20),
-    (2.0, 2.6, 2.20),
-)
-ROBOT_POSES = np.array([ROBOT_1_POSES, ROBOT_2_POSES, ROBOT_3_POSES])
-
+# 시작 자세는 (x, y, yaw) 순서이고 yaw의 단위는 라디안이다.
+ROBOT_START_POSES = np.array([
+    (0.0, 0.0, 0.10),
+    (0.9, 3.1, 0.05),
+    (5.4, 1.5, 2.45),
+])
+FORWARD_SPEEDS = (0.23, 0.20, 0.14)
+TURN_RATES = (0.015, -0.020, 0.027)
 INITIAL_OFFSETS = np.array([
-    (0.15, -0.08, 0.06),
+    (0.12, -0.08, 0.06),
     (-0.14, 0.16, -0.08),
     (0.10, 0.12, 0.05),
 ])
+ODOMETRY_BIAS_PER_SECOND = np.array([0.018, -0.005, np.deg2rad(0.8)])
 ROBOT_OBSERVATIONS = ((0, 1), (1, 2), (2, 0))
-LANDMARK_POSE = (3.5, 4.5, 0.0)
+LANDMARKS_XY = np.array([(-0.35, 4.4), (6.0, 4.5)])
 ANCHOR_ROBOT = 0
 
 STATE_COVARIANCE = 0.1 * np.eye(12)
@@ -46,101 +45,90 @@ ODOMETRY_COVARIANCE = 0.05**2 * np.eye(6)
 RANGE_BEARING_COVARIANCE = np.diag([0.1**2, np.deg2rad(3.0)**2])
 
 
-# Graph
-def transform(x, y, yaw):
-    c, s = np.cos(yaw), np.sin(yaw)
-    return np.array([
-        [c, -s, 0.0, x],
-        [s, c, 0.0, y],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ])
-
-
-def make_state(node_id, timestamp, pose):
+# 변수 노드 생성
+def make_state(node_id, timestamp, pose, covariance):
     state = gsolver.SE3PoseVelValue()
     state.pose = pose
     state.vel = np.zeros(6)
-    return gsolver.SE3PoseVel(node_id, state, STATE_COVARIANCE, timestamp)
+    return gsolver.SE3PoseVel(node_id, state, covariance, timestamp)
 
 
-def range_bearing(observer, target):
-    local = observer[:3, :3].T @ (target[:3, 3] - observer[:3, 3])
-    return np.array([np.linalg.norm(local), np.arctan2(local[1], local[0])])
+# ---------------------------- 문제 ----------------------
 
 
+# graph 생성
 def build_graph():
-    graph = gabp.MultiRobotGraph(len(ROBOT_POSES))
-    references = [[transform(*pose) for pose in trajectory] for trajectory in ROBOT_POSES]
-    states = [[] for _ in ROBOT_POSES]
+    graph = gabp.MultiRobotGraph(len(ROBOT_START_POSES))
+    references = reference_poses(TIMESTAMPS, ROBOT_START_POSES, FORWARD_SPEEDS, TURN_RATES)
+    motions = odometry_motions(references, TIME_STEP, ODOMETRY_BIAS_PER_SECOND)
+    states = [[] for _ in ROBOT_START_POSES]
 
-    landmark_pose = transform(*LANDMARK_POSE)
-    landmark = make_state("landmark", TIMESTAMPS[0], landmark_pose)
-    graph.add_pose(ANCHOR_ROBOT, TIMESTAMPS[0], landmark)
-    graph.add_factor(
-        ANCHOR_ROBOT,
-        gsolver.SE3PoseVelPrior("landmark_prior", landmark_pose, PRIOR_COVARIANCE),
-        landmark,
-    )
-
-    for robot, trajectory in enumerate(ROBOT_POSES):
+    # 시작 자세에 오프셋을 적용하고 odom으로 전체 초기 궤적 생성
+    for robot, start_pose in enumerate(ROBOT_START_POSES):
+        initial_pose = transform(*(start_pose + INITIAL_OFFSETS[robot]))
         for step, timestamp in enumerate(TIMESTAMPS):
-            initial_pose = transform(*(trajectory[step] + INITIAL_OFFSETS[robot]))
-            node = make_state(f"r{robot + 1}_t{step}", timestamp, initial_pose)
+            if step > 0:
+                initial_pose = initial_pose @ motions[robot, step - 1]
+            node = make_state(f"r{robot + 1}_t{step}", timestamp, initial_pose, STATE_COVARIANCE)
             graph.add_pose(robot, timestamp, node)
             states[robot].append(node)
 
-    # The first robot pose fixes the heading of the map around the landmark.
+    # anchor factor 연결
     graph.add_factor(
         ANCHOR_ROBOT,
         gsolver.SE3PoseVelPrior("initial_pose_prior", references[ANCHOR_ROBOT][0], PRIOR_COVARIANCE),
         states[ANCHOR_ROBOT][0],
     )
 
-    for robot, trajectory in enumerate(references):
-        for step, (first, second) in enumerate(zip(trajectory, trajectory[1:])):
-            motion = np.linalg.inv(first) @ second
+    # odom factor 연결
+    for robot, robot_motions in enumerate(motions):
+        for step, motion in enumerate(robot_motions):
             factor = gsolver.SE3PoseVelPoseVel(f"odom_r{robot + 1}_t{step}", motion, ODOMETRY_COVARIANCE)
             graph.add_factor(robot, factor, states[robot][step], states[robot][step + 1])
 
+    # measurement factor 연결
     for step in range(len(TIMESTAMPS)):
+        # robot-robot
         for observer, target in ROBOT_OBSERVATIONS:
-            measurement = range_bearing(references[observer][step], references[target][step])
+            measurement = range_bearing(references[observer, step], references[target, step, :2, 3])
             factor = gabp.RangeBearingFactor(
                 f"r{observer + 1}_sees_r{target + 1}_t{step}", measurement, RANGE_BEARING_COVARIANCE
             )
             graph.add_factor(observer, factor, states[observer][step], states[target][step])
-
+        # robot-landmark (고정 XY 좌표 사용)
         for robot, trajectory in enumerate(references):
-            measurement = range_bearing(trajectory[step], landmark_pose)
-            factor = gabp.RangeBearingFactor(
-                f"r{robot + 1}_sees_landmark_t{step}", measurement, RANGE_BEARING_COVARIANCE
-            )
-            graph.add_factor(robot, factor, states[robot][step], landmark)
+            for index, landmark_xy in enumerate(LANDMARKS_XY):
+                measurement = range_bearing(trajectory[step], landmark_xy)
+                factor = gabp.LandmarkRangeBearingFactor(
+                    f"r{robot + 1}_sees_landmark{index}_t{step}",
+                    landmark_xy, measurement, RANGE_BEARING_COVARIANCE,
+                )
+                graph.add_factor(robot, factor, states[robot][step])
 
-    return graph, states, landmark
+    return graph, states
 
 
-# Solve
-def capture_states(robot_states, landmark):
+# 자세와 world XY 공분산을 history에 저장
+def capture_states(robot_states):
     poses = np.array([[state.mu.pose for state in states] for states in robot_states])
     local_covariances = np.array([[state.sigma[:3, :3] for state in states] for states in robot_states])
 
-    # SE3PoseVel stores translation uncertainty in the local tangent frame.
+    # 로봇의 국소 좌표계에 저장된 위치 공분산을 세계 좌표계의 XY 평면에 투영한다.
     rotation_xy = poses[..., :2, :3]
     xy_covariances = rotation_xy @ local_covariances @ rotation_xy.swapaxes(-1, -2)
-    return poses, xy_covariances, landmark.mu.pose[:2, 3].copy()
+    return poses, xy_covariances
 
 
-def solve(graph, robot_states, landmark):
-    history = [capture_states(robot_states, landmark)]
+# solver
+def solve(graph, robot_states):
+    history = [capture_states(robot_states)]
     for _ in range(ITERATIONS):
         graph.iterate()
-        history.append(capture_states(robot_states, landmark))
+        history.append(capture_states(robot_states))
     return history
 
 
-# Plot
+# plotter
 def save_iteration_gif(history):
     import matplotlib
 
@@ -151,10 +139,11 @@ def save_iteration_gif(history):
     from matplotlib.lines import Line2D
     from matplotlib.patches import Ellipse
 
-    poses, covariances, landmark_positions = (np.stack(values) for values in zip(*history))
+    poses, covariances = (np.stack(values) for values in zip(*history))
     positions = poses[..., :2, 3]
     headings = poses[..., :2, 0]
 
+    # XY 공분산의 고유값과 고유벡터로 타원의 지름과 회전각을 정한다.
     symmetric_covariances = 0.5 * (covariances + covariances.swapaxes(-1, -2))
     eigenvalues, eigenvectors = np.linalg.eigh(symmetric_covariances)
     chi_squared = -2.0 * np.log1p(-ELLIPSE_CONFIDENCE)
@@ -163,8 +152,8 @@ def save_iteration_gif(history):
     angles = np.rad2deg(np.arctan2(major_axes[..., 1], major_axes[..., 0]))
 
     radius = 0.5 * diameters[..., 1, None]
-    lower = np.minimum((positions - radius).min(axis=(0, 1, 2)), landmark_positions.min(axis=0)) - 0.3
-    upper = np.maximum((positions + radius).max(axis=(0, 1, 2)), landmark_positions.max(axis=0)) + 0.3
+    lower = np.minimum((positions - radius).min(axis=(0, 1, 2)), LANDMARKS_XY.min(axis=0)) - 0.3
+    upper = np.maximum((positions + radius).max(axis=(0, 1, 2)), LANDMARKS_XY.max(axis=0)) + 0.3
 
     fig, ax = plt.subplots(figsize=(8.1, 7.0), constrained_layout=True)
     colors = ("#0072B2", "#D55E00", "#009E73")
@@ -181,7 +170,6 @@ def save_iteration_gif(history):
             ax.set_axisbelow(True)
             ax.grid(color="#DCE3EA", linewidth=0.7)
 
-            landmark_xy = landmark_positions[iteration]
             robot_edges = LineCollection(
                 [segment for observer, target in ROBOT_OBSERVATIONS
                  for segment in zip(robot_positions[observer], robot_positions[target])],
@@ -189,18 +177,17 @@ def save_iteration_gif(history):
                 label="Robot observation", zorder=2,
             )
             landmark_edges = LineCollection(
-                [(point, landmark_xy) for point in robot_positions.reshape(-1, 2)],
+                [(point, landmark) for point in robot_positions.reshape(-1, 2) for landmark in LANDMARKS_XY],
                 colors="#566676", linestyles=":", linewidths=1.2, alpha=0.55,
                 label="Landmark observation", zorder=2,
             )
             ax.add_collection(robot_edges)
             ax.add_collection(landmark_edges)
 
-            prior_x, prior_y = np.array([robot_positions[ANCHOR_ROBOT, 0], landmark_xy]).T
-            prior = ax.scatter(prior_x, prior_y, marker="s", s=172, facecolors="none",
+            prior = ax.scatter(*robot_positions[ANCHOR_ROBOT, 0], marker="s", s=172, facecolors="none",
                                edgecolors="#293644", linewidths=1.25, label="Pose prior", zorder=5)
-            landmark_marker = ax.scatter(*landmark_xy, marker="*", s=100, color="#293644",
-                                         label="Landmark", zorder=6)
+            landmark_marker = ax.scatter(*LANDMARKS_XY.T, marker="*", s=100, color="#293644",
+                                         label="Fixed landmarks", zorder=6)
 
             robot_markers = []
             for robot, (points, color) in enumerate(zip(robot_positions, colors)):
@@ -228,8 +215,8 @@ def save_iteration_gif(history):
 
 
 if __name__ == "__main__":
-    graph, robot_states, landmark = build_graph()
-    history = solve(graph, robot_states, landmark)
+    graph, robot_states = build_graph()
+    history = solve(graph, robot_states)
     save_iteration_gif(history)
 
     print(f"{'Robot':>5} {'Time [s]':>9} {'x [m]':>9} {'y [m]':>9} {'yaw [deg]':>10}")

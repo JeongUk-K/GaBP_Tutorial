@@ -1,6 +1,6 @@
 import csv
 import json
-from argparse import ArgumentParser
+from argparse import ArgumentParser, BooleanOptionalAction
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,37 +42,52 @@ class RunHistory:
         self.objective = WindowCost(timestamps, robots, landmarks, observations, **covariances)
         self.frames = []
 
-    def record(self, first, last, iteration, read_pose):
+    def _read_poses(self, first, last, read_pose):
         poses = np.array([
             [read_pose(robot_id, step) for robot_id in self.robot_ids]
             for step in range(first, last + 1)
         ])
         poses[..., 2] = wrap(poses[..., 2])
+        return poses
+
+    def record(self, first, last, iteration, read_pose):
+        poses = self._read_poses(first, last, read_pose)
         cost, factor_count = self.objective.evaluate(first, last, poses)
         self.frames.append(Frame(first, last, iteration, poses, self.landmarks, cost, factor_count))
         self.final_poses[first:last + 1] = poses
 
+    def record_final(self, first, last, iteration, read_pose):
+        if first > 0:
+            self.final_poses[:first] = self._read_poses(0, first - 1, read_pose)
+        self.record(first, last, iteration, read_pose)
 
-def run_solver_cli(main):
+
+def run_solver_cli(main, *, default_history):
     parser = ArgumentParser()
+    parser.add_argument("--history", action=BooleanOptionalAction, default=default_history,
+                        help="Save iteration CSVs and GIF in addition to the final trajectory PNG.")
     parser.add_argument("--metrics-json", type=Path, help="Write run metrics to this JSON file.")
-    main(metrics_path=parser.parse_args().metrics_json)
+    args = parser.parse_args()
+    main(history=args.history, metrics_path=args.metrics_json)
 
 
 def print_run_summary(history, observation_counts, *, solver, window, solve_iter,
-                      solve_seconds, output_seconds, metrics_path=None):
+                      odometry_count, solve_seconds, output_seconds, metrics_path=None):
     final = history.frames[-1]
     poses_added = final.last + 1
     active_count = poses_added - final.first
-    odometry_count = sum(1 for frame in history.frames if frame.iteration == 0 and frame.last > frame.first)
-    error_xy = history.final_poses[:poses_added, :, :2] - history.ground_truth[:poses_added, :, :2]
+    final_poses = history.final_poses[:poses_added]
+    error_xy = final_poses[..., :2] - history.ground_truth[:poses_added, :, :2]
     squared_error = np.sum(error_xy**2, axis=-1)
     rmse_by_robot = np.sqrt(np.mean(squared_error, axis=0))
-    final_window_cost = float(final.cost)
-    solve_ms_per_window = 1000 * solve_seconds / poses_added
+    full_graph_cost, _ = history.objective.evaluate(0, final.last, final_poses)
+    window_count = poses_added if window is not None else 1
+    solve_ms_per_window = 1000 * solve_seconds / window_count
+    graph_scope = f"{window:g} s window" if window is not None else "full graph"
+    iteration_scope = "iterations per window" if window is not None else "iterations"
 
     print(f"MRCLAM  |  {solver}  |  {history.elapsed[final.last]:g} s"
-          f"  |  {window:g} s window  |  {solve_iter} iterations per window"
+          f"  |  {graph_scope}  |  {solve_iter} {iteration_scope}"
           f"  |  {len(history.landmark_ids)} fixed landmarks")
     print(f"{'Robot':>5} {'Poses added':>12} {'Active':>7} {'Odometry':>10}"
           f" {'Robot obs.':>12} {'Landmark obs.':>15} {'XY RMSE (m)':>12}")
@@ -80,20 +95,21 @@ def print_run_summary(history, observation_counts, *, solver, window, solve_iter
         robot_observations, landmark_observations = observation_counts[robot_id]
         print(f"{robot_id:>5} {poses_added:>12} {active_count:>7} {odometry_count:>10}"
               f" {robot_observations:>12} {landmark_observations:>15} {rmse:>12.3f}")
-    print(f"\n{'Final window cost':<34} {final_window_cost:>14.6g}")
+    print(f"\n{'Full graph cost':<34} {full_graph_cost:>14.6g}")
     print(f"{'Optimizer time (s)':<34} {solve_seconds:>14.3f}")
-    print(f"{'Optimizer time per window (ms)':<34} {solve_ms_per_window:>14.3f}")
+    if window is not None:
+        print(f"{'Optimizer time per window (ms)':<34} {solve_ms_per_window:>14.3f}")
 
     if metrics_path is not None:
         metrics = {
-            "window_count": poses_added,
+            "window_count": window_count,
             "iterations_per_window": int(solve_iter),
             "solve_seconds": solve_seconds,
             "solve_ms_per_window": solve_ms_per_window,
             "output_seconds": output_seconds,
             "rmse_by_robot": dict(zip(history.robot_ids, rmse_by_robot.tolist())),
             "rmse": float(np.sqrt(np.mean(squared_error))),
-            "final_window_cost": final_window_cost,
+            "full_graph_cost": float(full_graph_cost),
         }
         metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
 

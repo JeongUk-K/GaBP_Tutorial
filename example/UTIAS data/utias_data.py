@@ -230,7 +230,7 @@ def initial_pose(data, timestamp):
 
 
 def planar_pose(pose):
-    return np.array([pose[0, 3], pose[1, 3], np.arctan2(pose[1, 0], pose[0, 0])])
+    return np.array([pose[0, -1], pose[1, -1], np.arctan2(pose[1, 0], pose[0, 0])])
 
 
 def wrap(angle):
@@ -254,7 +254,7 @@ def quadratic_cost(residual, precision):
 
 
 class WindowCost:
-    """Evaluate the active graph's planar objective at the reported pose estimates."""
+    """Evaluate the shared planar objective over a range of pose estimates."""
 
     def __init__(self, timestamps, robots, landmarks, observations, *,
                  robot_prior_covariance, odometry_covariance):

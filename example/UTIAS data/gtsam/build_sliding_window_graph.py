@@ -124,10 +124,13 @@ class GraphBuilder:
     active_steps: deque[StepFactors] = field(default_factory=deque)
 
     def add_step(self, step, *, first_step=0):
-        result = self.result
         while self.active_steps and self.active_steps[0].index < first_step:
             self.active_steps.popleft()
+        self.active_steps.append(self.build_step_factors(step, connect_odometry=step > first_step))
+        self.assemble_graph(first_step=first_step)
 
+    def build_step_factors(self, step, *, connect_odometry=True):
+        result = self.result
         measurements = gtsam.NonlinearFactorGraph()
         odometry = gtsam.NonlinearFactorGraph()
         timestamp = result.timestamps[step]
@@ -140,7 +143,7 @@ class GraphBuilder:
             else:
                 motion = planar_pose(integrate_odometry(robot.odometry, result.timestamps[step - 1], timestamp))
                 pose = compose(states[-1], motion)
-                if step > first_step:
+                if connect_odometry:
                     odometry.add(odometry_factor(pose_key(robot_id, step - 1), key, motion, self.odometry_noise))
             states.append(pose)
 
@@ -152,8 +155,10 @@ class GraphBuilder:
                 pose_key(observation.robot_id, step), target_key, observation.measurement, observation.covariance,
                 landmark_xy=landmark_xy,
             ))
-        self.active_steps.append(StepFactors(step, measurements, odometry))
+        return StepFactors(step, measurements, odometry)
 
+    def assemble_graph(self, *, first_step=0):
+        result = self.result
         graph = gtsam.NonlinearFactorGraph()
         values = gtsam.Values()
         for active in self.active_steps:

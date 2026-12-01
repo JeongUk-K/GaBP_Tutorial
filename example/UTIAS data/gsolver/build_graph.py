@@ -49,6 +49,11 @@ class GraphBuilder:
         self._add_pose_factors(step, motions, connect_odometry=connect_odometry)
         self._add_observation_factors(step)
 
+    def add_all_steps(self):
+        """전체 구간의 변수와 팩터를 순서대로 등록한다."""
+        for step in range(len(self.result.timestamps)):
+            self.add_step(step)
+
     def _add_pose_variables(self, step):
         """로봇마다 자세·속도 노드를 추가하고 적분한 오도메트리를 반환한다."""
         result = self.result
@@ -116,6 +121,17 @@ def make_state(node_id, timestamp, pose, velocity, covariance):
     return gsolver.SE3PoseVel(node_id, state, covariance, timestamp)
 
 
+def se3_pose_covariances(pose_covariances, out_of_plane_pose_std):
+    # 평면 (x, y, yaw) 공분산을 접공간 순서 [tx, ty, tz, rx, ry, rz]에 배치한다.
+    planar = np.ix_([0, 1, 5], [0, 1, 5])
+    graph_covariances = {}
+    for name, covariance in pose_covariances.items():
+        full_covariance = out_of_plane_pose_std**2 * np.eye(6)
+        full_covariance[planar] = covariance
+        graph_covariances[name] = full_covariance
+    return graph_covariances
+
+
 def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
                   state_covariance, robot_prior_covariance, odometry_covariance,
                   robot_measurement_covariance, landmark_measurement_covariance):
@@ -141,6 +157,5 @@ def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
 def build_graph(dataset_dir, **parameters):
     """배치 실행에 사용할 전체 로봇 변수 노드와 팩터를 구성한다."""
     builder = prepare_graph(dataset_dir, **parameters)
-    for step in range(len(builder.result.timestamps)):
-        builder.add_step(step)
+    builder.add_all_steps()
     return builder.result

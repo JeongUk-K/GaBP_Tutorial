@@ -8,15 +8,15 @@ import gabp
 import gsolver
 
 if __package__:
-    from .multirobot_example import make_state, range_bearing, transform
+    from .multirobot_example import make_state, odometry_motions, range_bearing, reference_poses, transform
 else:
-    from multirobot_example import make_state, range_bearing, transform
+    from multirobot_example import make_state, odometry_motions, range_bearing, reference_poses, transform
 
 
-# Parameters
+# 예제 설정
 TOTAL_TIME = 20.0
 TIME_STEP = 1.0
-WINDOW_SIZE = 5  # Number of active pose timestamps per robot.
+WINDOW_SIZE = 5  # 로봇마다 윈도우에 유지할 자세의 시각 개수.
 MESSAGE_PASSES_PER_WINDOW = 5
 
 GIF_PATH = Path(__file__).with_name("multirobot_sliding_window.gif")
@@ -38,70 +38,42 @@ INITIAL_OFFSETS = np.array([
 ODOMETRY_BIAS_PER_SECOND = np.array([0.018, -0.005, np.deg2rad(0.8)])
 
 ROBOT_OBSERVATIONS = ((0, 1), (1, 2), (2, 0))
-LANDMARK_POSES = ((-0.35, 4.4, 0.0), (6.0, 4.5, 0.0))
+LANDMARKS_XY = np.array([(-0.35, 4.4), (6.0, 4.5)])
+ANCHOR_ROBOT = 0
+
+STATE_COVARIANCE = 0.1 * np.eye(12)
 PRIOR_COVARIANCE = 0.01**2 * np.eye(6)
 ODOMETRY_COVARIANCE = 0.05**2 * np.eye(6)
 RANGE_BEARING_COVARIANCE = np.diag([0.1**2, np.deg2rad(3.0)**2])
 
 
-# Graph
-# Set reference data
-def reference_poses(timestamps):
-    references = []
-    for (x, y, yaw), speed, turn_rate in zip(ROBOT_START_POSES, FORWARD_SPEEDS, TURN_RATES):
-        half_turn = 0.5 * turn_rate * timestamps
-        distance = speed * timestamps * np.sinc(half_turn / np.pi)
-        references.append([
-            transform(px, py, heading)
-            for px, py, heading in zip(
-                x + distance * np.cos(yaw + half_turn),
-                y + distance * np.sin(yaw + half_turn),
-                yaw + 2.0 * half_turn,
-            )
-        ])
-    return np.array(references)
-
-# build grah : 
-def build_graph(end_time):
-    landmark_graph = len(ROBOT_START_POSES)
-    graph = gabp.MultiRobotGraph(landmark_graph + 1)
-    landmarks = []
-
-    # Give static landmarks an end-of-run timestamp so the time cutoff leaves them in the graph.
-    for index, pose in enumerate(LANDMARK_POSES, start=1):
-        mean = transform(*pose)
-        landmark = make_state(f"landmark_{index}", end_time, mean)
-        graph.add_pose(landmark_graph, end_time, landmark)
-        graph.add_factor(
-            landmark_graph,
-            gsolver.SE3PoseVelPrior(f"landmark_prior_{index}", mean, PRIOR_COVARIANCE),
-            landmark,
-        )
-        landmarks.append(landmark)
-
-    return graph, landmarks
+# ---------------------------- 문제 ----------------------
 
 
-def add_observations(graph, step, states, references, landmarks):
+# measurement factor 연결
+def add_observations(graph, step, states, references):
+    # robot-robot
     for observer, target in ROBOT_OBSERVATIONS:
         factor = gabp.RangeBearingFactor(
             f"r{observer}_sees_r{target}_{step}",
-            range_bearing(references[observer], references[target]),
+            range_bearing(references[observer], references[target, :2, 3]),
             RANGE_BEARING_COVARIANCE,
         )
         graph.add_factor(observer, factor, states[observer], states[target])
 
+    # robot-landmark (고정 XY 좌표 사용)
     for robot, state in enumerate(states):
-        for index, (landmark, landmark_pose) in enumerate(zip(landmarks, LANDMARK_POSES)):
-            factor = gabp.RangeBearingFactor(
+        for index, landmark_xy in enumerate(LANDMARKS_XY):
+            factor = gabp.LandmarkRangeBearingFactor(
                 f"r{robot}_sees_landmark{index}_{step}",
-                range_bearing(references[robot], transform(*landmark_pose)),
+                landmark_xy,
+                range_bearing(references[robot], landmark_xy),
                 RANGE_BEARING_COVARIANCE,
             )
-            graph.add_factor(robot, factor, state, landmark)
+            graph.add_factor(robot, factor, state)
 
 
-# Solve
+# history 프레임
 @dataclass(frozen=True)
 class Frame:
     timestamps: tuple
@@ -109,12 +81,13 @@ class Frame:
     poses: np.ndarray
     xy_covariances: np.ndarray
     ground_truth: np.ndarray
-    landmark_positions: np.ndarray
 
 
-def capture_frame(window, message_pass, ground_truth, landmarks):
+# 윈도우의 자세와 XY 공분산을 history 프레임에 저장
+def capture_frame(window, message_pass, ground_truth):
     poses = np.array([[state.mu.pose for state in states] for _, states in window])
     local_covariances = np.array([[state.sigma[:3, :3] for state in states] for _, states in window])
+    # 위치 공분산을 local frame에서 world XY로 변환
     rotation_xy = poses[..., :2, :3]
     xy_covariances = rotation_xy @ local_covariances @ rotation_xy.swapaxes(-1, -2)
     return Frame(
@@ -123,63 +96,69 @@ def capture_frame(window, message_pass, ground_truth, landmarks):
         poses,
         xy_covariances,
         ground_truth,
-        np.array([landmark.mu.pose[:2, 3] for landmark in landmarks]),
     )
 
 
+# sliding window solver
 def simulate():
     timestamps = np.arange(0.0, np.nextafter(TOTAL_TIME, np.inf), TIME_STEP)
-    references = reference_poses(timestamps)
+    references = reference_poses(timestamps, ROBOT_START_POSES, FORWARD_SPEEDS, TURN_RATES)
+    motions = odometry_motions(references, TIME_STEP, ODOMETRY_BIAS_PER_SECOND)
     ground_truth = references[:, :, :2, 3].swapaxes(0, 1)
-    graph, landmarks = build_graph(float(timestamps[-1]))
+    # graph 생성
+    graph = gabp.MultiRobotGraph(len(ROBOT_START_POSES))
     window = deque()
     history = []
 
     for step, time in enumerate(timestamps):
         timestamp = float(time)
-        motions = []
         if window:
+            # 편향이 있는 odom으로 다음 자세 초기화
             previous_states = window[-1][1]
-            bias = transform(*(TIME_STEP * ODOMETRY_BIAS_PER_SECOND))
-            motions = np.linalg.inv(references[:, step - 1]) @ references[:, step] @ bias
-            initial_poses = [state.mu.pose @ motion for state, motion in zip(previous_states, motions)]
+            initial_poses = [state.mu.pose @ motion for state, motion in zip(previous_states, motions[:, step - 1])]
         else:
             initial_poses = [
                 transform(*(pose + offset))
                 for pose, offset in zip(ROBOT_START_POSES, INITIAL_OFFSETS)
             ]
 
+        # 윈도우 밖의 변수 노드와 연결 팩터 제거
         if len(window) == WINDOW_SIZE:
             window.popleft()
             cutoff = window[0][0] if window else timestamp
             graph.prune_before(cutoff)
 
+        # 현재 시각의 변수 노드 생성
         states = []
         for robot, initial_pose in enumerate(initial_poses):
-            node = make_state(f"r{robot}_{step}", timestamp, initial_pose)
+            node = make_state(f"r{robot}_{step}", timestamp, initial_pose, STATE_COVARIANCE)
             graph.add_pose(robot, timestamp, node)
             states.append(node)
             if window:
+                # odom factor 연결
                 odometry = gsolver.SE3PoseVelPoseVel(
-                    f"odom_r{robot}_{step}", motions[robot], ODOMETRY_COVARIANCE
+                    f"odom_r{robot}_{step}", motions[robot, step - 1], ODOMETRY_COVARIANCE
                 )
                 graph.add_factor(robot, odometry, window[-1][1][robot], node)
 
+        # anchor factor 연결 (첫 step)
         if step == 0:
-            prior = gsolver.SE3PoseVelPrior("initial_pose_prior", references[0, 0], PRIOR_COVARIANCE)
-            graph.add_factor(0, prior, states[0])
+            prior = gsolver.SE3PoseVelPrior("initial_pose_prior", references[ANCHOR_ROBOT, 0], PRIOR_COVARIANCE)
+            graph.add_factor(ANCHOR_ROBOT, prior, states[ANCHOR_ROBOT])
 
-        add_observations(graph, step, states, references[:, step], landmarks)
+        # measurement factor 연결
+        add_observations(graph, step, states, references[:, step])
         window.append((timestamp, states))
-        history.append(capture_frame(window, 0, ground_truth, landmarks))
+        # history 저장 (갱신 전과 각 메시지 패스 직후)
+        history.append(capture_frame(window, 0, ground_truth))
         for message_pass in range(1, MESSAGE_PASSES_PER_WINDOW + 1):
             graph.iterate()
-            history.append(capture_frame(window, message_pass, ground_truth, landmarks))
+            history.append(capture_frame(window, message_pass, ground_truth))
 
     return history
 
 
-# Plot
+# plotter
 def save_iteration_gif(history):
     import matplotlib
 
@@ -197,10 +176,8 @@ def save_iteration_gif(history):
         np.diagonal(frame.xy_covariances, axis1=-2, axis2=-1).reshape(-1, 2) for frame in history
     ])
     radii = np.sqrt(chi_squared * np.maximum(variances, 0.0))
-    reference_points = np.concatenate(
-        [ground_truth.reshape(-1, 2)]
-        + [frame.landmark_positions for frame in history]
-    )
+    # 모든 프레임의 plot 축 범위 고정
+    reference_points = np.concatenate([ground_truth.reshape(-1, 2), LANDMARKS_XY])
     lower = np.minimum((positions - radii).min(axis=0), reference_points.min(axis=0)) - 0.3
     upper = np.maximum((positions + radii).max(axis=0), reference_points.max(axis=0)) + 0.3
 
@@ -213,7 +190,7 @@ def save_iteration_gif(history):
         for robot, color in enumerate(colors)
     ]
     legend.extend([
-        Line2D([], [], color=anchor_color, marker="*", linestyle="none", label="Landmark prior"),
+        Line2D([], [], color=anchor_color, marker="*", linestyle="none", label="Fixed landmark"),
         Line2D([], [], color=anchor_color, label="Odometry"),
         Line2D([], [], color=robot_edge_color, linestyle="--", label="Robot observation"),
         Line2D([], [], color=landmark_edge_color, linestyle=":", label="Landmark observation"),
@@ -250,12 +227,12 @@ def save_iteration_gif(history):
                 colors=robot_edge_color, linestyles="--", linewidths=0.9, alpha=0.5, zorder=2,
             ))
             ax.add_collection(LineCollection(
-                [(point, landmark) for point in points.reshape(-1, 2) for landmark in frame.landmark_positions],
+                [(point, landmark) for point in points.reshape(-1, 2) for landmark in LANDMARKS_XY],
                 colors=landmark_edge_color, linestyles=":", linewidths=0.9, alpha=0.27, zorder=2,
             ))
-            ax.scatter(*frame.landmark_positions.T, marker="*", s=122, color=anchor_color, zorder=6)
+            ax.scatter(*LANDMARKS_XY.T, marker="*", s=122, color=anchor_color, zorder=6)
             if frame.timestamps[0] == 0.0:
-                ax.scatter(*points[0, 0], marker="s", s=108, facecolors="none",
+                ax.scatter(*points[0, ANCHOR_ROBOT], marker="s", s=108, facecolors="none",
                            edgecolors=anchor_color, linewidths=1.1, zorder=5)
 
             for robot, color in enumerate(colors):

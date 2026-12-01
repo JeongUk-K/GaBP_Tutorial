@@ -1,17 +1,28 @@
 import numpy as np
 
-from save_history import load_results, load_states
+from save_history import load_results, load_states, save_results_csv
 
 
 ROBOT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#A35284", "#9D7600")
 
 
-def plot_trajectory(output_dir, *, solver):
+def write_run_outputs(run_history, output_dir, *, solver, solve_iter, fps, save_history, full_graph=False):
+    if not run_history.frames:
+        return
+    if save_history:
+        save_results_csv(run_history, output_dir)
+    plot_trajectory(output_dir, solver=solver, history=None if save_history else run_history)
+    if save_history:
+        plot_iterations(output_dir, solver=solver, solve_iter=solve_iter, fps=fps, full_graph=full_graph)
+
+
+def plot_trajectory(output_dir, *, solver, history=None):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
 
-    history = load_states(output_dir)
+    if history is None:
+        history = load_states(output_dir)
     figure = Figure(figsize=(8, 6), dpi=160, facecolor="white")
     FigureCanvasAgg(figure)
     axis = figure.subplots()
@@ -36,10 +47,11 @@ def plot_trajectory(output_dir, *, solver):
         ],
         loc="lower center", ncol=4, frameon=False, fontsize=9,
     )
+    output_dir.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_dir / "trajectory.png")
 
 
-def plot_iterations(output_dir, *, solver, solve_iter, fps):
+def plot_iterations(output_dir, *, solver, solve_iter, fps, full_graph=False):
     from matplotlib.animation import PillowWriter
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -78,7 +90,8 @@ def plot_iterations(output_dir, *, solver, solve_iter, fps):
         loc="lower center", ncol=8, frameon=False, fontsize=8, columnspacing=1.2,
     )
 
-    cost_ax.set(xlabel="Iteration", ylabel="Window cost", xlim=(-0.2, solve_iter + 0.2))
+    cost_ax.set(xlabel="Iteration", ylabel="Full graph cost" if full_graph else "Window cost",
+                xlim=(-0.2, solve_iter + 0.2))
     cost_ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
     cost_ax.grid(color="#E5E7EB", linewidth=0.6)
     cost_line, = cost_ax.plot([], [], "o-", color="#2563EB", linewidth=1.4, markersize=3)
@@ -115,8 +128,9 @@ def plot_iterations(output_dir, *, solver, solve_iter, fps):
             cost_line.set_data(iterations, costs)
             cost = f"{frame.cost:.4g}" if np.isfinite(frame.cost) else "non-finite"
             cost_label.set_text(f"Cost {cost}")
+            scope = "Full graph" if full_graph else f"Window {frame.last + 1}/{len(history.elapsed)}"
             title.set_text(
-                f"{solver}   |   Window {frame.last + 1}/{len(history.elapsed)}"
+                f"{solver}   |   {scope}"
                 f"   |   Iteration {frame.iteration}/{solve_iter}\n"
                 f"Active pose times {history.elapsed[frame.first]:g}–{history.elapsed[frame.last]:g} s"
             )
