@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from time import perf_counter
 
 import gtsam
 import numpy as np
@@ -18,7 +19,7 @@ from main_sliding_window import gauss_newton_delta
 # 예제 설정
 TOTAL_TIME = 20.0
 TIME_STEP = 1.0
-ITERATIONS = 1000
+ITERATIONS = 100
 UPDATE_WEIGHT = 1
 GIF_PATH = Path(__file__).with_name("multirobot_iterations.gif")
 GIF_FPS = 4
@@ -104,13 +105,14 @@ def capture_frame(graph, values, first, last, iteration, robot_count):
 
 
 # 고정 가중치 Gauss–Newton solver
-def solve_problem(problem, *, iterations, weight, window_size=None, history=False):
+def solve_problem(problem, *, iterations, weight, window_size=None, history=False, timings=None):
     robot_count, step_count = problem.references.shape[:2]
     estimates = np.empty((step_count, robot_count, 3))
     estimates[0] = problem.initial_poses
     last = step_count - 1
     full_graph = build_graph(problem, 0, last)
     frames = []
+    solve_seconds = 0.0
 
     for step in range(step_count):
         if step > 0:
@@ -125,13 +127,17 @@ def solve_problem(problem, *, iterations, weight, window_size=None, history=Fals
         if history:
             frames.append(capture_frame(graph, values, first, step, 0, robot_count))
         for iteration in range(1, iterations + 1):
+            started = perf_counter()
             delta = gauss_newton_delta(graph, values)
             values = values.retract(delta.scale(weight))
+            solve_seconds += perf_counter() - started
             if history:
                 frames.append(capture_frame(graph, values, first, step, iteration, robot_count))
         for index in range(first, step + 1):
             for robot in range(robot_count):
                 estimates[index, robot] = values.atVector(pose_key(robot, index))
+    if timings is not None:
+        timings["solve_seconds"] = solve_seconds
     return estimates, full_graph, frames
 
 

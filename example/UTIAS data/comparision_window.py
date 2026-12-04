@@ -57,13 +57,14 @@ def main(*, history=History_param, full_graph=False):
         metrics = [run_solver(solver, metrics_dir / f"{solver}.json", history=history, full_graph=full_graph)
                    for solver in ("gsolver", "gtsam", "my_gbp")]
     print_comparison(*metrics, full_graph=full_graph)
+    return metrics
 
 
 def run_cli(*, full_graph=False):
     parser = ArgumentParser()
     parser.add_argument("--history", action=BooleanOptionalAction, default=History_param,
                         help="Override iteration history output for all solvers.")
-    main(history=parser.parse_args().history, full_graph=full_graph)
+    return main(history=parser.parse_args().history, full_graph=full_graph)
 
 
 if __name__ == "__main__":

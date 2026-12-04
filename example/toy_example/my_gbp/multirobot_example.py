@@ -14,7 +14,7 @@ from example.toy_example.plot_results import save_iteration_gif
 # 예제 설정
 TOTAL_TIME = 20.0
 TIME_STEP = 1.0
-ITERATIONS = 30
+ITERATIONS = 100
 ETA_DAMPING = 0.0
 GIF_PATH = Path(__file__).with_name("multirobot_iterations.gif")
 GIF_FPS = 4

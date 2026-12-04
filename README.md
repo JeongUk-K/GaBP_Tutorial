@@ -94,7 +94,7 @@ python example/toy_example/gtsam/multirobot_example.py
 python example/toy_example/gtsam/multirobot_sliding_winddow_example.py
 ```
 
-비교 스크립트는 해당 gsolver 예제의 문제 설정과 반복 횟수를 세 솔버에 적용하고, 전체 및 로봇별 XY RMSE와 같은 전체 그래프로 평가한 최종 팩터 비용을 출력합니다. 슬라이딩 윈도우 모드에서는 마지막 윈도우에 남은 팩터의 비용도 출력합니다. 실행 전 [my_gbp_cpp Python 바인딩을 빌드하고 설치합니다](solver/my_gbp_cpp/README.md#빌드).
+비교 스크립트는 해당 gsolver 예제의 문제 설정을 세 솔버에 적용하고, 전체 및 로봇별 XY RMSE와 같은 전체 그래프로 평가한 최종 팩터 비용을 출력합니다. 슬라이딩 윈도우 모드에서는 gsolver 예제의 반복 횟수를 함께 적용하며, 마지막 윈도우에 남은 팩터의 비용도 출력합니다. 실행 전 [my_gbp_cpp Python 바인딩을 빌드하고 설치합니다](solver/my_gbp_cpp/README.md#빌드).
 
 ```bash
 OMP_NUM_THREADS=2 python example/toy_example/comparision_full.py
@@ -102,6 +102,8 @@ OMP_NUM_THREADS=2 python example/toy_example/comparision_window.py
 ```
 
 `comparision_full.py`는 전체 그래프를 비교하고, `comparision_window.py`는 슬라이딩 윈도우를 비교합니다. GTSAM의 `UPDATE_WEIGHT`와 `my_gbp`의 `ETA_DAMPING`은 각 모드의 솔버 예제에서 읽습니다.
+
+전체 그래프 비교는 각 솔버 예제의 `ITERATIONS`를 사용하며, UTIAS 비교와 같은 반복 횟수 및 최적화·출력·전체 실행 시간도 출력합니다. 각 솔버 폴더의 `results/full/`에 `states.csv`, `cost.csv`, `iteration_states.csv`, `trajectory.png`, `iterations.gif`, `metrics.json`을 저장하고, 통합 cost 그래프는 `example/toy_example/results/full_graph_cost.png`에 저장합니다. `--no-history`를 붙이면 반복 CSV/GIF 저장을 생략하고, 최종 궤적 PNG와 metrics JSON 및 통합 cost 그래프를 저장합니다.
 
 <details>
 <summary>로봇 두 대로 작은 그래프 직접 만들기</summary>
@@ -213,6 +215,7 @@ OMP_NUM_THREADS=2 python "example/UTIAS data/comparison_full.py"
 ```
 
 `comparison_full.py`는 세 솔버의 전체 그래프 예제를 실행하고, 각 예제에서 설정한 반복 횟수와 비용, RMSE, 실행 시간을 비교합니다.
+초기 상태(0회차)부터의 전체 팩터 비용을 `example/UTIAS data/results/full_graph_cost.png`에 저장합니다. `--no-history`로 실행해도 이 비교 그래프는 저장됩니다.
 
 ### 실행 결과와 반복 이력
 

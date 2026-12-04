@@ -13,7 +13,7 @@ from utias_data import load_problem_parameters
 
 # Solver and output settings
 solver_name = "GTSAM · Weighted Gauss-Newton"
-solve_iter = 300  # Gauss-Newton iterations on the full graph.
+solve_iter = 200  # Gauss-Newton iterations on the full graph.
 update_weight = 1  # Fraction of each Gauss-Newton step to apply.
 output_dir = Path(__file__).resolve().parent / "results" / "full"
 gif_fps = 15
@@ -33,29 +33,30 @@ def main(*, history=save_iteration_history, metrics_path=None):
     values = result.values
     run_history = RunHistory(
         result.timestamps, builder.data.robots, result.landmarks, builder.data.observations,
+        record_costs=metrics_path is not None,
         **pose_covariances,
     )
 
-    def record(iteration):
+    def record(iteration, *, keep_frame):
         run_history.record(
             0, last_step, iteration,
             lambda robot_id, pose_step: values.atVector(pose_key(robot_id, pose_step)),
+            keep_frame=keep_frame,
         )
 
+    record_iterations = history or metrics_path is not None
     solve_seconds = 0.0
     try:
-        if history:
-            record(0)
+        if record_iterations:
+            record(0, keep_frame=history)
         for iteration in range(1, solve_iter + 1):
             started = perf_counter()
             delta = gauss_newton_delta(result.graph, values)
             values = values.retract(delta.scale(update_weight))
             solve_seconds += perf_counter() - started
-            if history:
-                record(iteration)
+            if record_iterations or iteration == solve_iter:
+                record(iteration, keep_frame=history or iteration == solve_iter)
         builder.store_estimate(values)
-        if not history:
-            record(solve_iter)
     finally:
         started = perf_counter()
         write_run_outputs(run_history, output_dir, solver=solver_name, solve_iter=solve_iter,

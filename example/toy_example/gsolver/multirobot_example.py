@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -16,7 +17,7 @@ from example.toy_example.geometry import odometry_motions, range_bearing, refere
 TOTAL_TIME = 20.0
 TIME_STEP = 1.0
 TIMESTAMPS = np.arange(0.0, np.nextafter(TOTAL_TIME, np.inf), TIME_STEP)
-ITERATIONS = 1000
+ITERATIONS = 100
 GIF_PATH = Path(__file__).with_name("multirobot_iterations.gif")
 GIF_FPS = 4
 ELLIPSE_CONFIDENCE = 0.95
@@ -120,11 +121,16 @@ def capture_states(robot_states):
 
 
 # solver
-def solve(graph, robot_states):
+def solve(graph, robot_states, *, timings=None):
     history = [capture_states(robot_states)]
+    solve_seconds = 0.0
     for _ in range(ITERATIONS):
+        started = perf_counter()
         graph.iterate()
+        solve_seconds += perf_counter() - started
         history.append(capture_states(robot_states))
+    if timings is not None:
+        timings["solve_seconds"] = solve_seconds
     return history
 
 

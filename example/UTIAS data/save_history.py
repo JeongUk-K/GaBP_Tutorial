@@ -21,7 +21,7 @@ class Frame:
 
 
 class RunHistory:
-    def __init__(self, timestamps, robots, landmarks, observations, **covariances):
+    def __init__(self, timestamps, robots, landmarks, observations, *, record_costs=False, **covariances):
         self.timestamps = timestamps
         self.elapsed = timestamps - timestamps[0]
         self.robot_ids = tuple(robots)
@@ -41,6 +41,7 @@ class RunHistory:
         self.final_poses = np.full_like(self.ground_truth, np.nan)
         self.objective = WindowCost(timestamps, robots, landmarks, observations, **covariances)
         self.frames = []
+        self.iteration_costs = [] if record_costs else None
 
     def _read_poses(self, first, last, read_pose):
         poses = np.array([
@@ -50,11 +51,14 @@ class RunHistory:
         poses[..., 2] = wrap(poses[..., 2])
         return poses
 
-    def record(self, first, last, iteration, read_pose):
+    def record(self, first, last, iteration, read_pose, *, keep_frame=True):
         poses = self._read_poses(first, last, read_pose)
         cost, factor_count = self.objective.evaluate(first, last, poses)
-        self.frames.append(Frame(first, last, iteration, poses, self.landmarks, cost, factor_count))
-        self.final_poses[first:last + 1] = poses
+        if self.iteration_costs is not None:
+            self.iteration_costs.append((iteration, float(cost)))
+        if keep_frame:
+            self.frames.append(Frame(first, last, iteration, poses, self.landmarks, cost, factor_count))
+            self.final_poses[first:last + 1] = poses
 
     def record_final(self, first, last, iteration, read_pose):
         if first > 0:
@@ -111,6 +115,8 @@ def print_run_summary(history, observation_counts, *, solver, window, solve_iter
             "rmse": float(np.sqrt(np.mean(squared_error))),
             "full_graph_cost": float(full_graph_cost),
         }
+        if history.iteration_costs is not None:
+            metrics["iteration_costs"] = history.iteration_costs
         metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
 
 

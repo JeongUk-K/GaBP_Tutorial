@@ -11,7 +11,7 @@ from utias_data import load_problem_parameters
 
 # Solver and output settings
 solver_name = "my_gbp_cpp · GBP"
-solve_iter = 300  # 전체 그래프에서의 GBP 반복 횟수.
+solve_iter = 200  # 전체 그래프에서의 GBP 반복 횟수.
 eta_damping = 0.0  # 팩터 메시지의 정보벡터에 섞는 이전 값의 비율.
 update_weight = 1  # 전체 그래프에서 접공간 자세 증분의 반영 비율.
 initial_state_covariance = 0.1 * np.eye(3)  # 새 자세가 보내는 초기 메시지 공분산.
@@ -37,20 +37,21 @@ def main(*, history=save_iteration_history, metrics_path=None):
 
     run_history = RunHistory(
         result.timestamps, builder.data.robots, result.landmarks, builder.data.observations,
+        record_costs=metrics_path is not None,
         **pose_covariances,
     )
+    record_iterations = history or metrics_path is not None
     solve_seconds = 0.0
     try:
-        if history:
-            run_history.record(0, last_step, 0, builder.read_pose)
+        if record_iterations:
+            run_history.record(0, last_step, 0, builder.read_pose, keep_frame=history)
         for iteration in range(1, solve_iter + 1):
             started = perf_counter()
             result.graph.synchronous_iteration(update_weight=update_weight)
             solve_seconds += perf_counter() - started
-            if history:
-                run_history.record(0, last_step, iteration, builder.read_pose)
-        if not history:
-            run_history.record(0, last_step, solve_iter, builder.read_pose)
+            if record_iterations or iteration == solve_iter:
+                run_history.record(0, last_step, iteration, builder.read_pose,
+                                   keep_frame=history or iteration == solve_iter)
     finally:
         started = perf_counter()
         write_run_outputs(run_history, output_dir, solver=solver_name, solve_iter=solve_iter,

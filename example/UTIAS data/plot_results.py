@@ -6,6 +6,32 @@ from save_history import load_results, load_states, save_results_csv
 ROBOT_COLORS = ("#0072B2", "#D55E00", "#009E73", "#A35284", "#9D7600")
 
 
+def plot_full_graph_costs(metrics, output):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import MaxNLocator
+
+    figure = Figure(figsize=(8.4, 4.8), dpi=160, layout="constrained")
+    FigureCanvasAgg(figure)
+    axis = figure.subplots()
+    axis.set_yscale("symlog", linthresh=1.0)
+    for result, name, color, style in zip(
+        metrics, ("gsolver", "GTSAM", "my_gbp_cpp"), ROBOT_COLORS, ("-", "-", "--"),
+    ):
+        iterations, costs = np.asarray(result["iteration_costs"], dtype=float).T
+        axis.plot(iterations, np.where(np.isfinite(costs), costs, np.nan),
+                  color=color, linestyle=style, linewidth=1.8, label=name)
+    axis.set(xlabel="Iteration", ylabel="Full graph cost", xlim=(0, None))
+    if axis.get_ylim()[0] < 0:
+        axis.set_ylim(bottom=0)
+    axis.xaxis.set_major_locator(MaxNLocator(integer=True))
+    axis.set_axisbelow(True)
+    axis.grid(color="#E5E7EB", linewidth=0.7)
+    axis.legend(frameon=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output)
+
+
 def write_run_outputs(run_history, output_dir, *, solver, solve_iter, fps, save_history, full_graph=False):
     if not run_history.frames:
         return

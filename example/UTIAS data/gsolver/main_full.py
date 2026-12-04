@@ -12,7 +12,7 @@ from utias_data import load_problem_parameters, planar_pose
 
 # Solver and output settings
 solver_name = "gsolver · GBP"
-solve_iter = 1000  # 전체 그래프에서의 GBP 반복 횟수.
+solve_iter = 200  # 전체 그래프에서의 GBP 반복 횟수.
 message_weight = 1  # 새 pose-to-factor 메시지의 가중치.
 state_covariance = 0.1 * np.eye(12)  # Initial GBP covariance for pose and velocity.
 out_of_plane_pose_std = 0.0001  # Standard deviation for z [m], roll and pitch [rad].
@@ -40,20 +40,21 @@ def main(*, history=save_iteration_history, metrics_path=None):
 
     run_history = RunHistory(
         result.timestamps, builder.robots, result.landmarks, builder.observations,
+        record_costs=metrics_path is not None,
         **pose_covariances,
     )
+    record_iterations = history or metrics_path is not None
     solve_seconds = 0.0
     try:
-        if history:
-            run_history.record(0, last_step, 0, read_pose)
+        if record_iterations:
+            run_history.record(0, last_step, 0, read_pose, keep_frame=history)
         for iteration in range(1, solve_iter + 1):
             started = perf_counter()
             result.graph.iterate(message_weight)
             solve_seconds += perf_counter() - started
-            if history:
-                run_history.record(0, last_step, iteration, read_pose)
-        if not history:
-            run_history.record(0, last_step, solve_iter, read_pose)
+            if record_iterations or iteration == solve_iter:
+                run_history.record(0, last_step, iteration, read_pose,
+                                   keep_frame=history or iteration == solve_iter)
     finally:
         started = perf_counter()
         write_run_outputs(run_history, output_dir, solver=solver_name, solve_iter=solve_iter,

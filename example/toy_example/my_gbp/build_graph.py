@@ -1,3 +1,5 @@
+from time import perf_counter
+
 import numpy as np
 
 from example.toy_example.geometry import planar_poses, range_bearing, transform
@@ -62,12 +64,13 @@ def capture_frame(nodes, means, first, last, iteration):
 
 
 # 전체 구간 또는 활성 윈도우에서 my_gbp의 동기식 메시지 패싱을 실행한다.
-def solve_problem(problem, *, iterations, eta_damping, window_size=None, history=False):
+def solve_problem(problem, *, iterations, eta_damping, window_size=None, history=False, timings=None):
     robot_count, step_count = problem.references.shape[:2]
     estimates = np.empty((step_count, robot_count, 3, 3))
     estimates[0] = [to_se2(transform(*pose)) for pose in problem.initial_poses]
     motions = np.array([[to_se2(transform(*motion)) for motion in row] for row in problem.motions])
     frames = []
+    solve_seconds = 0.0
 
     for step in range(step_count):
         if step > 0:
@@ -82,10 +85,14 @@ def solve_problem(problem, *, iterations, eta_damping, window_size=None, history
         if history:
             frames.append(capture_frame(nodes, active, first, step, 0))
         for iteration in range(1, iterations + 1):
+            started = perf_counter()
             graph.synchronous_iteration()
+            solve_seconds += perf_counter() - started
             active[:] = [[node.mean for node in row] for row in nodes]
             if history:
                 frames.append(capture_frame(nodes, active, first, step, iteration))
+    if timings is not None:
+        timings["solve_seconds"] = solve_seconds
     return estimates, frames
 
 
