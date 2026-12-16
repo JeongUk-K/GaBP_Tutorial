@@ -49,62 +49,6 @@ python -c 'import gabp, gsolver; print(gabp.__file__); print(gsolver.__file__)'
 
 CMake가 Eigen, Rerun C++ SDK와 Apache Arrow, Python 바인딩용 nanobind를 가져오므로 첫 빌드에는 인터넷 연결이 필요합니다. 설치하면 `gabp`와 `gsolver`를 같은 가상환경에서 불러올 수 있습니다. 별도 경로에 체크아웃한 gsolver 소스를 쓰려면 첫 CMake 명령에 `-DGSOLVER_SOURCE_DIR=/absolute/path/to/gsolver`를 추가합니다.
 
-## 1. `toy_example`에서 GBP 배우기
-
-### 전체 그래프에서 메시지 패싱
-
-[기본 예제](example/toy_example/gsolver/multirobot_example.py)는 로봇 3대의 0초부터 20초까지 1초 간격의 자세를 추정합니다. 각 로봇의 시작 자세에 오프셋을 더하고, 편향이 있는 오도메트리로 초기 궤적을 만듭니다. 전체 구간의 변수와 팩터를 등록한 뒤 GBP를 실행합니다.
-
-```bash
-OMP_NUM_THREADS=2 python example/toy_example/gsolver/multirobot_example.py
-```
-
-1. `build_graph()`에서 시각별 로봇 상태를 `SE3PoseVel` 변수 노드로 만들어 `graph.add_pose()`로 등록합니다.
-2. `graph.add_factor()`로 아래 제약을 연결합니다. 로봇 간 관측은 관측자의 자세, 관측 대상의 자세 순서로 연결합니다.
-
-   | 팩터 | 연결하는 변수 | 사용하는 정보 |
-   | --- | --- | --- |
-   | Prior | 첫 번째 로봇의 시작 자세 | 초기 기준과 그 불확실성 |
-   | Odometry | 같은 로봇의 연속 두 자세 | 두 시각 사이의 상대 운동 |
-   | `RangeBearingFactor` | 관측자와 같은 시각의 다른 로봇 | 로봇 사이의 거리와 방위각 |
-   | `LandmarkRangeBearingFactor` | 관측한 로봇의 자세 하나 | 고정된 랜드마크 XY 좌표와 거리·방위각 관측 |
-
-3. `solve()`에서 `graph.iterate()`를 30번 호출합니다. 한 번 호출할 때 팩터가 변수로 메시지를 보내고, 변수는 받은 메시지로 평균과 공분산을 갱신한 뒤 팩터로 보낼 메시지를 계산합니다.
-
-스크립트는 로봇별 최종 `x`, `y`, `yaw`를 출력하고, 같은 폴더에 `multirobot_iterations.gif`를 저장합니다. GIF에서 실선은 오도메트리 연결, 파선은 로봇 간 관측, 점선은 랜드마크 관측을 나타냅니다. 자세마다 표시되는 타원은 XY 공분산을 나타냅니다.
-
-### 슬라이딩 윈도우에서 메시지 패싱
-
-[슬라이딩 윈도우 예제](example/toy_example/gsolver/multirobot_sliding_winddow_example.py)는 0초부터 20초까지 1초 간격으로 자세와 관측을 그래프에 추가합니다. 로봇마다 최근 5개 시각의 자세를 유지하고, 매 시각마다 GBP 메시지 패싱을 5회 수행합니다.
-
-```bash
-OMP_NUM_THREADS=2 python example/toy_example/gsolver/multirobot_sliding_winddow_example.py
-```
-
-`simulate()`를 따라 읽으면 현재 추정 자세와 오도메트리로 새 자세를 초기화하는 과정, `graph.prune_before()`가 컷오프보다 오래된 자세와 연결 팩터를 제거하는 과정, 새 관측으로 윈도우 안의 상태를 갱신하는 과정을 볼 수 있습니다. 같은 폴더의 `multirobot_sliding_window.gif`에 전체 참 궤적과 현재 윈도우의 추정 자세가 함께 표시됩니다.
-
-두 합성 예제는 같은 기준 궤적, 오도메트리, 거리·방위각 관측과 공분산을 사용합니다. 문제 파라미터는 각 스크립트 상단에 정의되어 있습니다. 두 랜드마크의 XY 좌표는 팩터에 상수로 전달하며, GIF에서는 별표로 표시합니다.
-
-### gsolver, GTSAM, my_gbp_cpp 비교
-
-[GTSAM을 빌드](#gtsam-빌드)한 뒤 `toy_example/gtsam/`에서 전체 그래프와 슬라이딩 윈도우 예제를 각각 실행할 수 있습니다. 각 파일 상단에 문제 파라미터가 있고, 같은 폴더에 추정 궤적과 XY 주변 공분산을 보여주는 GIF가 생성됩니다.
-
-```bash
-python example/toy_example/gtsam/multirobot_example.py
-python example/toy_example/gtsam/multirobot_sliding_winddow_example.py
-```
-
-비교 스크립트는 해당 gsolver 예제의 문제 설정을 세 솔버에 적용하고, 전체 및 로봇별 XY RMSE와 같은 전체 그래프로 평가한 최종 팩터 비용을 출력합니다. 슬라이딩 윈도우 모드에서는 gsolver 예제의 반복 횟수를 함께 적용하며, 마지막 윈도우에 남은 팩터의 비용도 출력합니다. 실행 전 [my_gbp_cpp Python 바인딩을 빌드하고 설치합니다](solver/my_gbp_cpp/README.md#빌드).
-
-```bash
-OMP_NUM_THREADS=2 python example/toy_example/comparision_full.py
-OMP_NUM_THREADS=2 python example/toy_example/comparision_window.py
-```
-
-`comparision_full.py`는 전체 그래프를 비교하고, `comparision_window.py`는 슬라이딩 윈도우를 비교합니다. GTSAM의 `UPDATE_WEIGHT`와 `my_gbp`의 `ETA_DAMPING`은 각 모드의 솔버 예제에서 읽습니다.
-
-전체 그래프 비교는 각 솔버 예제의 `ITERATIONS`를 사용하며, UTIAS 비교와 같은 반복 횟수 및 최적화·출력·전체 실행 시간도 출력합니다. 각 솔버 폴더의 `results/full/`에 `states.csv`, `cost.csv`, `iteration_states.csv`, `trajectory.png`, `iterations.gif`, `metrics.json`을 저장하고, 통합 cost 그래프는 `example/toy_example/results/full_graph_cost.png`에 저장합니다. `--no-history`를 붙이면 반복 CSV/GIF 저장을 생략하고, 최종 궤적 PNG와 metrics JSON 및 통합 cost 그래프를 저장합니다.
-
 <details>
 <summary>로봇 두 대로 작은 그래프 직접 만들기</summary>
 
@@ -146,28 +90,40 @@ graph.add_factor(0, odom, a0, a1)
 graph.add_factor(0, observation, a1, b1)
 
 graph.iterate()
-graph.prune_before(1.0)
-graph.iterate()
 print('두 번째 로봇의 추정 XY', b1.mu.pose[:2, 3])
 PY
 ```
 
 </details>
 
-### `my_gbp_cpp`로 실행
+## 1. `toy_example`에서 로봇별 그래프 비교
 
-`toy_example/my_gbp/`의 두 예제는 [my_gbp_cpp Python 바인딩](solver/my_gbp_cpp/README.md#빌드)으로 C++ 솔버를 호출합니다. 자세는 SE(2)로 표현하고, 랜드마크의 XY 좌표는 고정합니다. 각 팩터에 analytic Jacobian을 전달합니다. 팩터는 연결된 변수의 현재 belief 평균에서 선형화하며, 메시지를 보낼 때는 수신 팩터의 기여를 뺀 cavity를 사용합니다.
+[공통 문제](example/toy_example/util/problem.py)에서 로봇 3대는 각각 `(0, 0, 0)`, `(1, 1, 0)`, `(1, 0, 0)`에서 시작합니다. 각 로봇은 조향각을 바꿔 세 번 이동하며 시작을 포함해 자세를 4개씩 가집니다. 편향된 오도메트리로 초기 궤적을 만들고, 각 시각에 서로 거리와 방위각을 관측합니다. 비용은 로봇 1의 첫 자세 prior 1개, odometry 9개, 방향별 로봇 관측 24개로 계산합니다.
+
+| 예제 | 그래프와 반복 방식 |
+| --- | --- |
+| `gtsam_ADMM` | 로봇별 GTSAM 그래프를 순차 갱신하고 공유 XY를 ADMM으로 합의합니다. 로봇 간 관측과 합의 팩터는 TBB 지원 GTSAM에서 병렬 선형화할 수 있습니다. |
+| `gtsam` | 모든 로봇의 자세를 한 그래프에 두고 Gauss–Newton으로 배치 최적화합니다. |
+| `my_gbp` | 한 그래프 안에서 C++ GBP 메시지와 belief를 OpenMP로 갱신합니다. |
+| `my_gbp_multirobot` | 로봇 그래프를 순차 실행하고 각 그래프 내부는 OpenMP로 갱신합니다. 외부 라운드에서 로봇 간 가우시안 메시지를 교환합니다. |
+
+각 솔버는 `build_graph.py`로 그래프를 만들고 `main.py`로 단독 실행할 수 있습니다. 반복 횟수는 각 `main.py` 상단에 있습니다. 가상환경에 [GTSAM](#gtsam-빌드), [ADMM 바인딩](#로봇별-gtsam과-admm-합의), [my_gbp_cpp 바인딩](solver/my_gbp_cpp/README.md#빌드)을 설치합니다.
 
 ```bash
-OMP_NUM_THREADS=2 python example/toy_example/my_gbp/multirobot_example.py
-OMP_NUM_THREADS=2 python example/toy_example/my_gbp/multirobot_sliding_winddow_example.py
+python example/toy_example/run_all.py
+python example/toy_example/multirobot.py
+python example/toy_example/gbp.py --internal-iters 500 --internal-iters-per-exchange 1 10 100
 ```
 
-첫 예제는 전체 그래프에서 `ITERATIONS`회 반복합니다. 두 번째 예제는 최근 5개 시각의 그래프를 다시 구성하고, 이전에 계산한 자세를 초기값으로 넣어 윈도우마다 5회 반복합니다. 두 예제 모두 전체 XY RMSE와 전체 그래프의 팩터 비용을 출력하고, 실행 파일 옆에 추정 궤적과 기준 궤적을 담은 GIF를 저장합니다.
+단일 그래프는 `INTERNAL_ITERS`만큼 갱신합니다. 분할 그래프의 기본 설정은 외부 교환 1회 전 각 로봇의 내부 반복 10회(`INTERNAL_ITERS_PER_EXCHANGE`), 전체 외부 교환 50회(`EXTERNAL_ITERS`)입니다. 세 로봇이 순차로 각각 한 번씩 갱신하면 내부 반복 1회입니다.
+
+`run_all.py`는 네 솔버를 누적 내부 반복 수로, `multirobot.py`는 두 분할 솔버를 외부 교환 횟수로 비교합니다. `gbp.py`는 모든 설정에 누적 내부 반복 500회를 적용하고, 분할 GBP의 교환 간격 1·10·100회를 비교합니다. 전체 내부 반복 수가 교환 간격의 배수가 아니면 마지막 블록은 남은 내부 반복만 수행합니다.
+
+비교별 결과 폴더 `example/toy_example/results/{run_all,multirobot,gbp}/`에 `summary.csv`, `full_graph_costs.csv`, `full_graph_cost.png`가 저장됩니다. 솔버별 `iteration_costs.csv`에는 내부 갱신 직후와 외부 교환 직후의 비용을 기록합니다. 전체 그래프 비용은 prior, odometry, 거리·방위각 관측 항의 합으로 계산합니다. 자세 이력 CSV와 GIF는 `--history`로 저장합니다.
 
 ## 2. UTIAS MR.CLAM 실데이터에서 솔버 비교
 
-UTIAS 예제는 저장소의 [MR.CLAM Dataset 1](dataset/MRCLAM1/MRCLAM_Dataset1)을 사용합니다. gsolver, GTSAM, my_gbp_cpp로 전체 그래프와 슬라이딩 윈도우를 실행할 수 있습니다. `Landmark_Groundtruth.dat`의 XY 좌표를 알려진 지도 위치로 사용하므로, 랜드마크 관측 팩터는 관측한 로봇 자세 하나만 제약합니다.
+UTIAS 전체 그래프 예제는 저장소의 [MR.CLAM Dataset 1](dataset/MRCLAM1/MRCLAM_Dataset1)을 사용합니다. `Landmark_Groundtruth.dat`의 XY 좌표를 알려진 지도 위치로 사용하므로, 랜드마크 관측 팩터는 관측한 로봇 자세 하나만 제약합니다.
 
 ### GTSAM 빌드
 
@@ -190,43 +146,78 @@ python -c 'import gtsam; print(gtsam.__file__)'
 
 ### 문제 설정과 실행
 
-세 솔버는 [problem_param.xml](example/UTIAS%20data/problem_param.xml)에서 같은 데이터 구간과 관측을 읽습니다. `start_time`은 모든 로봇의 데이터가 공통으로 존재하는 구간의 시작점으로부터의 오프셋입니다. `duration`은 실행 구간, `window`는 슬라이딩 윈도우 길이, `odom_dt`와 `landmark_dt`는 각각 자세와 랜드마크 관측의 샘플링 간격입니다. 시간 단위는 초이며, 팩터의 불확실성은 미터와 도 단위의 표준편차로 입력합니다.
+솔버는 [util/problem_param.xml](example/UTIAS%20data/util/problem_param.xml)에서 같은 데이터 구간과 관측을 읽습니다. `start_time`은 모든 로봇의 데이터가 공통으로 존재하는 구간의 시작점으로부터의 오프셋입니다. `duration`은 실행 구간이며, `odom_dt`와 `landmark_dt`는 각각 자세와 랜드마크 관측의 샘플링 간격입니다. 시간 단위는 초이며, 팩터의 불확실성은 미터와 도 단위의 표준편차로 입력합니다. 공통 데이터 로딩, 이력 저장, 시각화 코드는 `util/`에 있습니다.
 
-각 실행 스크립트의 상단에서 반복 횟수 `solve_iter`를 설정합니다. gsolver는 `message_weight`로 새 변수→팩터 메시지의 반영 비율을, GTSAM은 `update_weight`로 Gauss–Newton 증분의 반영 비율을 정합니다. [my_gbp_cpp](solver/my_gbp_cpp/README.md#빌드)는 SE(2)와 analytic Jacobian을 사용하며, `eta_damping`은 이전 정보벡터의 반영 비율입니다. 윈도우가 이동하면 빠진 자세와 연결 팩터를 제거하고 남은 자세와 메시지를 이어서 사용합니다.
+### 전체 그래프와 CPU 병렬화 비교
+
+| 예제 | 그래프와 실행 방식 |
+| --- | --- |
+| `gtsam/main.py` | 전체 로봇을 단일 그래프에 두고 Gauss–Newton으로 최적화 |
+| `my_gbp/main.py` | 전체 로봇을 단일 GBP 그래프에 두고 그래프 내부를 OpenMP로 갱신 |
+| `gtsam_ADMM/main.py` | 로봇별 GTSAM 그래프를 순차 갱신한 뒤 외부 XY 합의 |
+| `my_gbp_multirobot/main.py` | 로봇별 그래프를 순차 갱신하고 각 그래프 내부에서 OpenMP를 사용한 뒤 외부 메시지 교환 |
+
+```bash
+python "example/UTIAS data/run_all.py" --threads 1 8 --repeats 3
+python "example/UTIAS data/run_all.py" --solvers gtsam_ADMM my_gbp_multirobot --threads 1 4 8
+```
+
+`run_all.py`는 실행을 하나씩 진행합니다. Linux에서는 실행별로 같은 CPU 집합을 할당하고 OpenMP 스레드 수를 설정합니다. 각 구성은 공통 XML에서 같은 문제를 만들고, 같은 누적 내부 반복을 수행합니다. `--internal-iters`는 누적 반복 수이고 `--internal-iters-per-exchange`는 분할 솔버의 교환 간격입니다. 비교 곡선의 비용은 모든 내부 반복에서 기록합니다.
+
+`results/run_all/`에 전체 비용 곡선, 시간 비교 그림, 반복 실행별 CSV와 중앙값 요약 CSV를 저장합니다. 최적화 시간은 내부 반복과 외부 교환에 걸린 시간의 합입니다. 프로세스 전체 시간과 그래프 구성 시간은 별도 열로 기록합니다.
+
+### gsolver를 포함한 전체 그래프 비교
+
+`comparison_full.py`는 gsolver, GTSAM 배치, 단일 그래프 GBP의 `main.py`를 차례대로 실행합니다. 각 파일에서 반복 횟수와 솔버 설정을 조정할 수 있습니다.
 
 ```bash
 OMP_NUM_THREADS=2 python "example/UTIAS data/gsolver/main.py"
-python "example/UTIAS data/gtsam/main_sliding_window.py"
-OMP_NUM_THREADS=2 python "example/UTIAS data/my_gbp/main_sliding_window.py"
-OMP_NUM_THREADS=2 python "example/UTIAS data/comparision_window.py"
-```
-
-각 스크립트는 단독으로 실행할 수 있습니다. `comparision_window.py`는 세 슬라이딩 윈도우 예제를 순서대로 실행한 뒤 전체 및 로봇별 XY RMSE, 전체 그래프 비용(`Full graph cost`), 최적화 시간과 윈도우당 평균 시간, 출력 및 전체 실행 시간을 표로 보여줍니다. 전체 그래프 비용은 윈도우에서 빠진 자세를 포함한 전체 최종 궤적에서 공통 prior, 오도메트리와 관측 팩터의 비용을 합산한 값입니다. 전체 XY RMSE는 모든 로봇의 추정 자세를 합쳐 계산하고, 최적화 시간은 반복 갱신 구간을 측정합니다.
-
-전체 구간을 한 번에 풀려면 각 솔버의 `main_full.py`를 실행합니다. XML의 `start_time`과 `duration`으로 선택한 자세와 팩터를 모두 등록하고, 전체 그래프에서 `solve_iter`회 갱신합니다.
-
-my_gbp_cpp 예제는 gsolver와 동일하게 새 자세의 초기 메시지 공분산에 `0.1 * I`를 사용합니다. 메시지 결합에 사용하는 약한 고정 prior의 표준편차는 `weak_prior_std`로 별도로 설정합니다. 전체 그래프에서 자세 증분을 반영하는 비율은 `main_full.py`의 `update_weight`에서 설정합니다.
-
-```bash
-OMP_NUM_THREADS=2 python "example/UTIAS data/gsolver/main_full.py"
-python "example/UTIAS data/gtsam/main_full.py"
-OMP_NUM_THREADS=2 python "example/UTIAS data/my_gbp/main_full.py"
+python "example/UTIAS data/gtsam/main.py"
+OMP_NUM_THREADS=2 python "example/UTIAS data/my_gbp/main.py"
 OMP_NUM_THREADS=2 python "example/UTIAS data/comparison_full.py"
 ```
 
-`comparison_full.py`는 세 솔버의 전체 그래프 예제를 실행하고, 각 예제에서 설정한 반복 횟수와 비용, RMSE, 실행 시간을 비교합니다.
-초기 상태(0회차)부터의 전체 팩터 비용을 `example/UTIAS data/results/full_graph_cost.png`에 저장합니다. `--no-history`로 실행해도 이 비교 그래프는 저장됩니다.
+`comparison_full.py`는 비용, RMSE, 실행 시간을 비교하고 초기 상태부터의 전체 팩터 비용을 `example/UTIAS data/results/full_graph_cost.png`에 저장합니다. `--no-history`로 실행해도 이 비교 그래프는 저장됩니다.
+
+### 로봇별 GTSAM과 ADMM 합의
+
+로봇마다 로컬 GTSAM 그래프를 풀고, 거리·방위각 관측에 필요한 상대 로봇의 XY 복사본을 합의시킵니다. 기존 GTSAM Python 환경에서 ADMM 합의 모듈을 빌드한 뒤 예제를 실행합니다.
+
+```bash
+python -m pip install nanobind
+cmake -S src/gtsam/admm -B build/gtsam_admm -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python"
+cmake --build build/gtsam_admm --parallel 2
+cmake --install build/gtsam_admm --prefix "$VIRTUAL_ENV"
+```
+
+`gtsam_ADMM/build_graph.py`에서 모든 자세를 로봇별 그래프에 먼저 등록하고, 첫 외부 교환에서 공유 XY 복사본을 추가합니다. `main.py`와 `comparison_pallel.py`에서 각 로봇의 GTSAM 최적화를 순차 실행합니다. 각 라운드에서는 로컬 Gauss–Newton 스텝을 마친 뒤 공유 XY를 모아 ADMM 합의를 수행합니다.
+
+```bash
+python "example/UTIAS data/gtsam_ADMM/main.py" --internal-iters-per-exchange 10 --external-iters 20
+```
+
+`results/gtsam_ADMM/`에 최종 궤적과 `iteration_costs.csv`를 저장합니다. CSV에는 누적 내부 반복 수, 외부 교환 횟수, 공통 cost와 교환 직후의 primal·dual residual이 포함됩니다. 공통 cost는 prior, odometry, 관측 팩터로 계산합니다.
+
+`comparison_pallel.py`는 GTSAM + ADMM과 로봇별 my_gbp_cpp를 두 프로세스에서 동시에 실행합니다. 기본 반복 횟수는 파일 상단의 `EXTERNAL_ITERS`와 `INTERNAL_ITERS`에서 설정합니다.
+
+```bash
+OMP_NUM_THREADS=2 python "example/UTIAS data/comparison_pallel.py"
+```
+
+`results/parallel_comparison/`에 RMSE·cost 비교표, 외부 반복별 공통 cost의 CSV와 PNG, 솔버별 실행 로그와 궤적을 저장합니다. `--external-iters`와 `--internal-iters`로 두 솔버의 반복 횟수를 함께 바꿀 수 있고, `--history`로 개별 반복 이력과 GIF를 저장할 수 있습니다. 실행 시간은 두 프로세스가 같은 머신에서 동시에 실행됐을 때의 값입니다.
+
+`robot_iteration_cost.csv`에는 초기 상태, 각 내부 스텝 직후, 각 외부 교환 직후의 로봇별 비용이 들어갑니다. `internal_iter`는 해당 외부 라운드에서의 내부 스텝 번호입니다. 공통 비용의 prior·odometry는 자세 소유자에게, 랜드마크·로봇 간 관측은 관측자에게 배정합니다. `local_graph_cost`는 GTSAM에서 XY 복사본과 합의 패널티를 포함한 로컬 그래프 비용, GBP에서 로컬 팩터와 변수 prior의 energy입니다. `consensus_penalty_cost`는 GTSAM + ADMM의 로컬 비용에 포함된 항입니다. 로봇별 비용을 평가하는 시간은 `Optimizer time`과 별도로 측정합니다.
 
 ### 실행 결과와 반복 이력
 
-단독 실행은 각 실행 스크립트의 `save_iteration_history`를 사용합니다. 두 비교 스크립트는 [comparision_window.py](example/UTIAS%20data/comparision_window.py)의 `History_param`을 세 솔버에 적용합니다. 명령행의 `--history` 또는 `--no-history`가 파일의 기본값보다 우선합니다.
+각 솔버의 명령행에서 `--history` 또는 `--no-history`로 반복 이력 저장 여부를 선택합니다. `run_all.py --history`는 실행 구성별 첫 시도의 이력을 저장합니다.
 
 | 이력 옵션 | 실행 중 출력 및 저장 |
 | --- | --- |
 | `False` / `--no-history` | 최종 요약을 터미널에 출력하고 `trajectory.png`에 전체 추정 궤적과 참 궤적을 그립니다. |
 | `True` / `--history` | 최종 요약과 `trajectory.png`에 더해 최종 자세와 참 자세(`states.csv`), 반복별 비용(`cost.csv`), 반복별 자세(`iteration_states.csv`), 반복 과정(`iterations.gif`)을 저장합니다. |
 
-슬라이딩 윈도우 결과는 `example/UTIAS data/` 아래 각 솔버 폴더의 `results/`에 저장됩니다. 전체 그래프 결과는 각 솔버의 `results/full/`에 저장됩니다. 이전 실행의 파일도 폴더에 남습니다.
+네 솔버 벤치마크에서 쓰는 `main.py`의 결과는 공통 `results/` 아래에 저장됩니다. `comparison_full.py`의 개별 솔버 결과와 gsolver 단독 실행 결과는 해당 솔버 폴더의 `results/full/`에 저장됩니다.
 
 ## C++ 라이브러리만 빌드
 
@@ -236,4 +227,10 @@ cmake -S . -B build-cpp -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-cpp --config Release --target gabp_factors gabp_multirobot_graph --parallel 2
 ```
 
-관측 팩터는 `gabp_factors`를, 다중 로봇 그래프 관리는 `gabp_multirobot_graph`를 링크합니다. 관련 헤더는 [include/factors](include/factors)와 [include/multirobot](include/multirobot)에 있습니다. 데이터셋 영상 스크립트 [animate_mrclam.py](dataset/MRCLAM1/animate_mrclam.py)를 별도로 실행하려면 `python -m pip install imageio-ffmpeg`를 추가로 실행합니다.
+관측 팩터는 `gabp_factors`를, 다중 로봇 그래프 관리는 `gabp_multirobot_graph`를 링크합니다. gsolver 연동 코드는 [include/gsolver](include/gsolver)와 [src/gsolver](src/gsolver), GTSAM용 ADMM 코드는 [include/gtsam/admm](include/gtsam/admm)와 [src/gtsam/admm](src/gtsam/admm)에 있습니다. 데이터셋 영상 스크립트 [animate_mrclam.py](dataset/MRCLAM1/animate_mrclam.py)를 별도로 실행하려면 `python -m pip install imageio-ffmpeg`를 추가로 실행합니다.
+
+my_gbp_cpp의 팩터와 다중 로봇 구현, Python 바인딩은 [solver/my_gbp_cpp](solver/my_gbp_cpp)에 있습니다. 솔버를 설치한 뒤 GaBP_Tutorial 루트에서 참조 Python 솔버와 toy 예제를 사용하는 통합 테스트를 실행할 수 있습니다.
+
+~~~bash
+OMP_NUM_THREADS=4 python -m unittest discover -s tests/my_gbp_cpp_integration
+~~~

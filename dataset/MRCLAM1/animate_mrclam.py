@@ -1,11 +1,14 @@
 """Render MRCLAM1 ground-truth motion and recorded range/bearing observations.
 
 Requires numpy, matplotlib and imageio-ffmpeg. Run this file from any directory.
+Start and end times are relative to the common pose and observation coverage
+of all five robots. Use --duration or --end-time to set the end of the clip.
 Measurement endpoints are computed from the observer's interpolated ground-truth
 pose at the measurement timestamp; they are not snapped to true target positions.
 """
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import argparse
 import math
 import time
@@ -42,7 +45,7 @@ def load_dataset(folder):
         gt = np.loadtxt(folder / f"Robot{robot_id}_Groundtruth.dat", ndmin=2)
         measurements = np.loadtxt(folder / f"Robot{robot_id}_Measurement.dat", ndmin=2)
         for name, array in [("ground truth", gt), ("measurements", measurements)]:
-            if not np.isfinite(array).all() or np.any(np.diff(array[:, 0]) < 0):
+            if not len(array) or not np.isfinite(array).all() or np.any(np.diff(array[:, 0]) < 0):
                 raise ValueError(f"Robot {robot_id}: invalid {name}")
         valid = (measurements[:, 0] >= gt[0, 0]) & (measurements[:, 0] <= gt[-1, 0])
         if not valid.all():
@@ -60,9 +63,35 @@ def load_dataset(folder):
 
 def render(args):
     landmarks, robots = load_dataset(args.data)
-    start = max(robot["gt"][0, 0] for robot in robots)
-    end = min(robot["gt"][-1, 0] for robot in robots)
+    files = [robot[key] for robot in robots for key in ("gt", "measurements")]
+    common_start = max(array[0, 0] for array in files)
+    common_end = min(array[-1, 0] for array in files)
+    if common_end <= common_start:
+        raise ValueError("The five robots have no common pose and observation interval")
+    start = common_start + args.start_time
+    end = common_end
+    if args.duration is not None:
+        end = start + args.duration
+    elif args.end_time is not None:
+        end = common_start + args.end_time
+    if not common_start <= start < end <= common_end:
+        raise ValueError(f"Choose 0 <= start < end <= {common_end-common_start:.3f} s "
+                         "relative to the common start")
     duration = end - start
+    output = args.output
+    if output is None:
+        if args.start_time == 0 and args.duration is None and args.end_time is None:
+            output = ROOT / "mrclam1_measurements.mp4"
+        else:
+            output = ROOT / f"mrclam1_{args.start_time:g}s_to_{end-common_start:.6f}s.mp4"
+
+    for robot in robots:
+        times = robot["measurements"][:, 0]
+        first = np.searchsorted(times, start, side="left")
+        last = np.searchsorted(times, end, side="right")
+        for key in ("measurements", "subjects", "segments"):
+            robot[key] = robot[key][first:last]
+
     frame_count = math.ceil(duration * args.fps / args.speed) + 1
     timestamps = np.minimum(start + np.arange(frame_count) * args.speed / args.fps, end)
     all_positions = np.vstack([landmarks[:, 1:3]] + [r["gt"][:, 1:3] for r in robots])
@@ -151,7 +180,8 @@ def render(args):
 
     def update(frame):
         now = timestamps[frame]
-        clock.set_text(f"Dataset time  {now-start:7.1f} / {duration:.1f} s     |     "
+        clock.set_text(f"Dataset time  {now-common_start:.1f} s     |     "
+                       f"Clip  {now-start:.1f} / {duration:.1f} s     |     "
                        f"Playback  {args.speed:g}x     |     {args.fps} fps")
         progress.set_width(now-start)
         total = 0
@@ -164,10 +194,12 @@ def render(args):
             triangle = np.array([[.31, 0], [.075, .085], [.075, -.085]])
             art["heading"].set_xy(triangle @ rotation.T + [x, y])
             art["label"].set_position((x+.16, y+.18))
-            a, b = np.searchsorted(gt[:, 0], [now-30., now], side="right")
-            trail = np.vstack([gt[a:b, 1:3], [x, y]])[::4]
+            a, b = np.searchsorted(gt[:, 0], [max(start, now-30.), now], side="right")
+            trail = np.vstack([gt[a:b:4, 1:3], [x, y]])
             art["trail"].set_data(trail[:, 0], trail[:, 1])
-            lo, hi = np.searchsorted(measurements[:, 0], [now-1., now], side="right")
+            # At fast playback, also show measurements collected since the last frame.
+            visible_from = min(now-1., timestamps[frame-1]) if frame else now-1.
+            lo, hi = np.searchsorted(measurements[:, 0], [visible_from, now], side="right")
             seen[i][lo:hi] = True
             total += hi
             active = subjects[lo:hi]
@@ -192,50 +224,69 @@ def render(args):
         for artist in draw_order:
             fig.draw_artist(artist)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Clip: {start-common_start:.3f} to {end-common_start:.3f} s "
+          f"from the common start ({duration:.3f} s of dataset time).", flush=True)
     update(int(np.argmin(np.abs(timestamps - (start + 300)))))
     if args.preview:
         args.preview.parent.mkdir(parents=True, exist_ok=True)
         from PIL import Image
         Image.fromarray(np.asarray(fig.canvas.buffer_rgba())).save(args.preview)
     if args.preview_only:
+        plt.close(fig)
         return
     for mask in seen:
         mask[:] = False
-    writer = imageio_ffmpeg.write_frames(str(args.output), (1600, 1000), fps=args.fps,
-                codec="libx264", quality=7, macro_block_size=2,
-                output_params=["-movflags", "+faststart", "-preset", "veryfast"])
-    writer.send(None)
-    started = time.monotonic()
-    try:
-        for frame in range(frame_count):
-            update(frame)
-            rgb = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
-            writer.send(rgb)
-            if frame % 300 == 0 or frame == frame_count-1:
-                print(f"Frame {frame+1}/{frame_count}; elapsed {time.monotonic()-started:.1f}s", flush=True)
-    finally:
-        writer.close()
-        plt.close(fig)
-    for i, mask in enumerate(seen, 1):
-        if not mask.all():
-            raise RuntimeError(f"Robot {i}: {np.sum(~mask)} measurements were not visualized")
-    decoded_frames, seconds = imageio_ffmpeg.count_frames_and_secs(str(args.output))
-    if decoded_frames != frame_count:
-        raise RuntimeError(f"Decoded {decoded_frames} frames; expected {frame_count}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".mrclam-", dir=output.parent) as temporary:
+        video = Path(temporary) / "clip.mp4"
+        writer = imageio_ffmpeg.write_frames(str(video), (1600, 1000), fps=args.fps,
+                    codec="libx264", quality=7, macro_block_size=2,
+                    output_params=["-movflags", "+faststart", "-preset", "veryfast"])
+        started = time.monotonic()
+        try:
+            writer.send(None)
+            for frame in range(frame_count):
+                update(frame)
+                rgb = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
+                writer.send(rgb)
+                if frame % 300 == 0 or frame == frame_count-1:
+                    print(f"Frame {frame+1}/{frame_count}; elapsed {time.monotonic()-started:.1f}s", flush=True)
+        finally:
+            writer.close()
+            plt.close(fig)
+        for i, mask in enumerate(seen, 1):
+            if not mask.all():
+                raise RuntimeError(f"Robot {i}: {np.sum(~mask)} measurements were not visualized")
+        decoded_frames, seconds = imageio_ffmpeg.count_frames_and_secs(str(video))
+        if decoded_frames != frame_count:
+            raise RuntimeError(f"Decoded {decoded_frames} frames; expected {frame_count}")
+        video.replace(output)
     print(f"Verified {decoded_frames} frames, {seconds:.3f}s, all {total_measurements} measurements visualized.")
-    print(args.output.resolve())
+    print(output.resolve())
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT / "MRCLAM_Dataset1")
-    parser.add_argument("--output", type=Path, default=ROOT / "mrclam1_measurements.mp4")
+    parser.add_argument("--output", type=Path, help="Output MP4 path. Clips use a name based on the time range by default.")
+    parser.add_argument("--start-time", type=float, default=0.,
+                        help="Start offset in seconds from the common start of all five robots.")
+    clip_end = parser.add_mutually_exclusive_group()
+    clip_end.add_argument("--duration", type=float, help="Length of the clip in dataset seconds.")
+    clip_end.add_argument("--end-time", type=float, help="End offset in seconds from the same common start.")
     parser.add_argument("--speed", type=float, default=10.)
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--preview", type=Path)
     parser.add_argument("--preview-only", action="store_true")
     arguments = parser.parse_args()
-    if arguments.speed <= 0 or arguments.fps <= 0:
-        parser.error("speed and fps must be positive")
-    render(arguments)
+    if not math.isfinite(arguments.speed) or arguments.speed <= 0 or arguments.fps <= 0:
+        parser.error("speed must be finite and positive, and fps must be positive")
+    if not math.isfinite(arguments.start_time) or arguments.start_time < 0:
+        parser.error("start-time must be finite and nonnegative")
+    for value, name in ((arguments.duration, "duration"), (arguments.end_time, "end-time")):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            parser.error(f"{name} must be finite and positive")
+    try:
+        render(arguments)
+    except ValueError as error:
+        parser.error(str(error))

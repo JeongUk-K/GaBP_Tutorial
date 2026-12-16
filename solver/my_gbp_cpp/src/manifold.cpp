@@ -1,8 +1,10 @@
-#include <my_gbp_cpp/gbp.hpp>
+#include <my_gbp_cpp/manifold.hpp>
 
 #include <Eigen/LU>
 
 #include <cmath>
+#include <stdexcept>
+#include <utility>
 
 namespace my_gbp {
 namespace {
@@ -20,7 +22,53 @@ Eigen::Matrix2d translation_map(double theta) {
 
 }  // namespace
 
+struct Manifold::Operations {
+    Eigen::Index state_rows;
+    Eigen::Index state_cols;
+    Retract retract;
+    Local local;
+    LocalJacobian local_jacobian;
+    StateValidator validate_state;
+};
+
+Manifold::Manifold(Geometry geometry, Eigen::Index dofs) : geometry(geometry), dofs(dofs) {
+    if ((geometry != Geometry::Euclidean || dofs <= 0) && (geometry != Geometry::SE2 || dofs != 3)) {
+        throw std::invalid_argument("Invalid built-in manifold or tangent dimension");
+    }
+}
+
+Manifold::Manifold(Eigen::Index dofs, std::shared_ptr<const Operations> operations)
+    : geometry(Geometry::Custom), dofs(dofs), operations_(std::move(operations)) {}
+
+Manifold Manifold::custom(Eigen::Index dofs, Eigen::Index state_rows, Eigen::Index state_cols,
+                          Retract retract, Local local, LocalJacobian local_jacobian,
+                          StateValidator validate_state) {
+    if (dofs <= 0 || state_rows <= 0 || state_cols <= 0 || !retract || !local || !local_jacobian) {
+        throw std::invalid_argument("A custom manifold requires positive dimensions, retract, local, and a local Jacobian");
+    }
+    return Manifold(dofs, std::make_shared<const Operations>(Operations{
+        state_rows, state_cols, std::move(retract), std::move(local),
+        std::move(local_jacobian), std::move(validate_state),
+    }));
+}
+
+bool Manifold::accepts(const Matrix& state) const {
+    if (operations_) {
+        return state.rows() == operations_->state_rows && state.cols() == operations_->state_cols
+            && state.allFinite() && (!operations_->validate_state || operations_->validate_state(state));
+    }
+    const Eigen::Index cols = geometry == Geometry::Euclidean ? 1 : 3;
+    return state.rows() == dofs && state.cols() == cols && state.allFinite();
+}
+
 Matrix Manifold::retract(const Matrix& state, const Vector& delta) const {
+    if (operations_) {
+        Matrix result = operations_->retract(state, delta);
+        if (result.rows() != operations_->state_rows || result.cols() != operations_->state_cols || !result.allFinite()) {
+            throw std::invalid_argument("Manifold retract must return a finite state of the registered shape");
+        }
+        return result;
+    }
     if (geometry == Geometry::Euclidean) {
         return state.col(0) + delta;
     }
@@ -35,6 +83,13 @@ Matrix Manifold::retract(const Matrix& state, const Vector& delta) const {
 }
 
 Vector Manifold::local(const Matrix& reference, const Matrix& state) const {
+    if (operations_) {
+        Vector result = operations_->local(reference, state);
+        if (result.size() != dofs || !result.allFinite()) {
+            throw std::invalid_argument("Manifold local must return a finite vector of the tangent dimension");
+        }
+        return result;
+    }
     if (geometry == Geometry::Euclidean) {
         return state.col(0) - reference.col(0);
     }
@@ -51,6 +106,9 @@ Vector Manifold::local(const Matrix& reference, const Matrix& state) const {
 }
 
 Matrix Manifold::local_jacobian(const Vector& delta) const {
+    if (operations_) {
+        throw std::invalid_argument("A registered manifold's local Jacobian requires both reference states");
+    }
     if (geometry == Geometry::Euclidean) {
         return Matrix::Identity(dofs, dofs);
     }
@@ -69,6 +127,17 @@ Matrix Manifold::local_jacobian(const Vector& delta) const {
     right_jacobian.topLeftCorner<2, 2>() = translation_map(-theta);
     right_jacobian.topRightCorner<2, 1>() = c * delta.head<2>() + d * perpendicular;
     return right_jacobian.partialPivLu().solve(Eigen::Matrix3d::Identity());
+}
+
+Matrix Manifold::rebase_jacobian(const Matrix& reference, const Matrix& state, const Vector& offset) const {
+    if (!operations_) {
+        return local_jacobian(offset);
+    }
+    Matrix jacobian = operations_->local_jacobian(reference, state);
+    if (jacobian.rows() != dofs || jacobian.cols() != dofs || !jacobian.allFinite()) {
+        throw std::invalid_argument("Manifold local Jacobian must be finite and square in the tangent dimension");
+    }
+    return jacobian;
 }
 
 }  // namespace my_gbp

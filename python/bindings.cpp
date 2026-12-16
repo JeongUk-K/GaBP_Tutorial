@@ -1,8 +1,8 @@
-#include "factors/landmark_range_bearing_factor.h"
-#include "factors/landmark_squared_range_factor.h"
-#include "factors/range_bearing_factor.h"
-#include "factors/range_factor.h"
-#include "multirobot/MultiRobotGraph.h"
+#include "gsolver/factors/landmark_range_bearing_factor.h"
+#include "gsolver/factors/landmark_squared_range_factor.h"
+#include "gsolver/factors/range_bearing_factor.h"
+#include "gsolver/factors/range_factor.h"
+#include "gsolver/multirobot/MultiRobotGraph.h"
 
 #include <gsolver/graph/types/factors/se3_posevel_posevel.h>
 #include <gsolver/graph/types/factors/se3_posevel_prior.h>

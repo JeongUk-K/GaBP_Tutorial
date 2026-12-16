@@ -1,10 +1,15 @@
-#include <my_gbp_cpp/gbp.hpp>
+#include <my_gbp_cpp/graph.hpp>
+#include "my_gbp_cpp/multirobot/MultiRobotGraph_my_gbp.h"
 
 #include <nanobind/eigen/dense.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/vector.h>
+
+#include <stdexcept>
 
 namespace nb = nanobind;
 using namespace my_gbp;
@@ -13,6 +18,28 @@ NB_MODULE(_my_gbp_cpp, module) {
     nb::enum_<Geometry>(module, "Geometry")
         .value("Euclidean", Geometry::Euclidean)
         .value("SE2", Geometry::SE2);
+
+    nb::class_<Manifold>(module, "Manifold")
+        .def_static("se3", &Manifold::se3)
+        .def_ro("tangent_dim", &Manifold::dofs)
+        .def("retract", [](const Manifold& model, const Matrix& state, const Vector& delta) {
+            if (!model.accepts(state) || delta.size() != model.dofs || !delta.allFinite()) {
+                throw std::invalid_argument("Retract requires a valid state and tangent vector");
+            }
+            return model.retract(state, delta);
+        }, nb::arg("state"), nb::arg("delta"))
+        .def("local", [](const Manifold& model, const Matrix& reference, const Matrix& state) {
+            if (!model.accepts(reference) || !model.accepts(state)) {
+                throw std::invalid_argument("Local coordinates require valid manifold states");
+            }
+            return model.local(reference, state);
+        }, nb::arg("reference"), nb::arg("state"))
+        .def("local_jacobian", [](const Manifold& model, const Matrix& reference, const Matrix& state) {
+            if (!model.accepts(reference) || !model.accepts(state)) {
+                throw std::invalid_argument("A local Jacobian requires valid manifold states");
+            }
+            return model.rebase_jacobian(reference, state, model.local(reference, state));
+        }, nb::arg("reference"), nb::arg("state"));
 
     nb::class_<Gaussian>(module, "NdimGaussian")
         .def_prop_ro("eta", [](const Gaussian& value) { return Matrix(value.eta); })
@@ -40,6 +67,7 @@ NB_MODULE(_my_gbp_cpp, module) {
         })
         .def_ro("iters_since_relin", &Factor::iters_since_relin)
         .def_ro("eta_damping", &Factor::eta_damping)
+        .def_ro("huber_threshold", &Factor::huber_threshold)
         .def_prop_ro("factor", [](const Factor& factor) { return factor.information; })
         .def_prop_ro("_reference_states", [](const Factor& factor) { return factor.references; })
         .def_prop_ro("messages", [](const Factor& factor) { return factor.messages; })
@@ -68,11 +96,54 @@ NB_MODULE(_my_gbp_cpp, module) {
                                       std::move(initial_covariance)).id;
         }, nb::arg("geometry"), nb::arg("dofs"), nb::arg("mean"), nb::arg("covariance"),
            nb::arg("initial_covariance").none())
+        .def("_add_variable", [](FactorGraph& graph, const Manifold& manifold, Matrix mean,
+                                 Matrix covariance, std::optional<Matrix> initial_covariance) {
+            return graph.add_variable(manifold, std::move(mean), std::move(covariance),
+                                      std::move(initial_covariance)).id;
+        }, nb::arg("manifold"), nb::arg("mean"), nb::arg("covariance"), nb::arg("initial_covariance").none())
         .def("_add_factor", [](FactorGraph& graph, std::vector<const Variable*> variables, Matrix covariance,
-                               Factor::Residual residual, Factor::Jacobian jacobian) {
+                               Factor::Residual residual, Factor::Jacobian jacobian,
+                               std::optional<double> huber_threshold) {
             return graph.add_factor(std::move(variables), std::move(covariance),
-                                    std::move(residual), std::move(jacobian)).id;
-        })
+                                    std::move(residual), std::move(jacobian), huber_threshold).id;
+        }, nb::arg("variables"), nb::arg("covariance"), nb::arg("residual"), nb::arg("jacobian"),
+           nb::arg("huber_threshold").none())
+        .def("_add_pose_prior", [](FactorGraph& graph, const Variable* variable,
+                                   const Eigen::Matrix3d& measurement, Matrix covariance,
+                                   std::optional<double> huber_threshold) {
+            return graph.add_pose_prior(variable, measurement, std::move(covariance), huber_threshold).id;
+        }, nb::arg("variable"), nb::arg("measurement"), nb::arg("covariance"), nb::arg("huber_threshold").none())
+        .def("_add_odometry", [](FactorGraph& graph, const Variable* first, const Variable* second,
+                                 const Eigen::Matrix3d& measurement, Matrix covariance,
+                                 std::optional<double> huber_threshold) {
+            return graph.add_odometry(first, second, measurement, std::move(covariance), huber_threshold).id;
+        }, nb::arg("first"), nb::arg("second"), nb::arg("measurement"), nb::arg("covariance"),
+           nb::arg("huber_threshold").none())
+        .def("_add_se3_prior", [](FactorGraph& graph, const Variable* variable,
+                                  const Eigen::Matrix4d& measurement, Matrix covariance,
+                                  std::optional<double> huber_threshold) {
+            return graph.add_se3_prior(variable, measurement, std::move(covariance), huber_threshold).id;
+        }, nb::arg("variable"), nb::arg("measurement"), nb::arg("covariance"), nb::arg("huber_threshold").none())
+        .def("_add_se3_between", [](FactorGraph& graph, const Variable* first, const Variable* second,
+                                    const Eigen::Matrix4d& measurement, Matrix covariance,
+                                    std::optional<double> huber_threshold) {
+            return graph.add_se3_between(first, second, measurement, std::move(covariance), huber_threshold).id;
+        }, nb::arg("first"), nb::arg("second"), nb::arg("measurement"), nb::arg("covariance"),
+           nb::arg("huber_threshold").none())
+        .def("_add_landmark_observation", [](FactorGraph& graph, const Variable* observer,
+                                             const Eigen::Vector2d& landmark, const Eigen::Vector2d& measurement,
+                                             Matrix covariance, std::optional<double> huber_threshold) {
+            return graph.add_landmark_observation(observer, landmark, measurement,
+                                                  std::move(covariance), huber_threshold).id;
+        }, nb::arg("observer"), nb::arg("landmark"), nb::arg("measurement"), nb::arg("covariance"),
+           nb::arg("huber_threshold").none())
+        .def("_add_robot_observation", [](FactorGraph& graph, const Variable* observer, const Variable* target,
+                                           const Eigen::Vector2d& measurement, Matrix covariance,
+                                           std::optional<double> huber_threshold) {
+            return graph.add_robot_observation(observer, target, measurement, std::move(covariance),
+                                               huber_threshold).id;
+        }, nb::arg("observer"), nb::arg("target"), nb::arg("measurement"), nb::arg("covariance"),
+           nb::arg("huber_threshold").none())
         .def("_variable", &FactorGraph::variable, nb::rv_policy::reference)
         .def("_factor", &FactorGraph::factor, nb::rv_policy::reference)
         .def("_factor_ids", &FactorGraph::factor_ids)
@@ -89,4 +160,21 @@ NB_MODULE(_my_gbp_cpp, module) {
         .def("energy", &FactorGraph::energy)
         .def("get_states", &FactorGraph::get_states)
         .def("_mean_change", &FactorGraph::mean_change);
+
+    nb::class_<MultiRobotGraph_my_gbp>(module, "MultiRobotGraph_my_gbp")
+        .def(nb::init<std::vector<std::shared_ptr<FactorGraph>>>(), nb::arg("graphs"))
+        .def("add_cross_factor", &MultiRobotGraph_my_gbp::add_cross_factor,
+             nb::arg("endpoints"), nb::arg("covariance"), nb::arg("residual"), nb::arg("jacobian"),
+             nb::arg("huber_threshold").none())
+        .def("add_robot_observation", &MultiRobotGraph_my_gbp::add_robot_observation,
+             nb::arg("observer"), nb::arg("target"), nb::arg("measurement"), nb::arg("covariance"),
+             nb::arg("huber_threshold").none())
+        .def("add_se3_between", &MultiRobotGraph_my_gbp::add_se3_between,
+             nb::arg("first"), nb::arg("second"), nb::arg("measurement"), nb::arg("covariance"),
+             nb::arg("huber_threshold").none())
+        .def("remove_cross_factor", &MultiRobotGraph_my_gbp::remove_cross_factor)
+        .def("iterate_internal_parallel", &MultiRobotGraph_my_gbp::iterate_internal_parallel,
+             nb::arg("sweeps"), nb::arg("local_relin") = true, nb::arg("update_weight") = 1.0)
+        .def("iterate_external", &MultiRobotGraph_my_gbp::iterate_external,
+             nb::arg("local_relin") = true, nb::arg("update_weight") = 1.0);
 }

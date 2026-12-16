@@ -1,0 +1,307 @@
+% !TeX program = xelatex
+\documentclass[conference]{IEEEtran}
+\usepackage{kotex}
+\setmainfont{texgyretermes}[Extension=.otf,UprightFont=*-regular,
+                           BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setmainhangulfont[BoldFont={NanumMyeongjo Bold},ItalicFont={NanumMyeongjo},
+                   FontFace={m}{sc}{NanumMyeongjo}]{NanumMyeongjo}
+\setsanshangulfont[BoldFont={NanumGothic Bold}]{NanumGothic}
+\usepackage{amsmath,amssymb,graphicx,booktabs,cite,flushend}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}{report/figures/}}
+\renewcommand{\abstractname}{초록}
+\renewcommand{\IEEEkeywordsname}{주요어}
+\renewcommand{\refname}{참고문헌}
+\newcommand{\SE}{\mathrm{SE}}
+\newcommand{\wrap}{\operatorname{wrap}}
+\newcommand{\Retr}{\operatorname{Retr}}
+\newcommand{\Local}{\operatorname{Local}}
+
+\title{다중 로봇 협력 위치 추정을 위한\\가우시안 신뢰 전파의 구현과 수렴 분석}
+\author{\IEEEauthorblockN{2261286 김정욱}\IEEEauthorblockA{CORA}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+다중 로봇의 경로를 추정하기 위해 가우시안 신뢰 전파(Gaussian belief propagation, GBP) 솔버를 C++로 구현하였다. 거리 제곱 관측을 이용한 예제에서는 선형화 지점에 따라 추정값이 달라졌다. 해당 관측을 제외한 평균에서 선형화하면 추정값이 첫 반복부터 1에 머물렀고, 관측을 포함한 평균에서 선형화하면 Gauss--Newton과 같은 값인 0.977907로 수렴하였다.
+UTIAS MR.CLAM Dataset 1의 100초 구간에서 로봇 5대의 경로를 추정하였다. 이때 새 메시지와 자세 증분을 그대로 반영하면 추정값이 발산하였다. 이를 완화하기 위해 이전 메시지와 새 메시지를 섞는 방법과 계산한 자세 증분의 절반만 반영하는 방법을 비교하였다. 두 방법의 최종 위치 오차는 RMSE 기준으로 6.01\,cm였다. 비용이 최종값의 101\% 이하로 유지되기 시작한 시점은 메시지 댐핑을 적용한 경우 256회차, 자세 증분 가중치를 적용한 경우 145회차였다.
+\end{abstract}
+\begin{IEEEkeywords}
+가우시안 신뢰 전파, 팩터 그래프, 협력 위치 추정, 접공간, 선형화, 댐핑
+\end{IEEEkeywords}
+
+\section{서론}
+로봇이 이동하면서 다른 로봇까지의 거리와 방위각을 측정하면 두 로봇의 경로를 함께 보정할 수 있다. 팩터 그래프에서는 각 시점의 자세를 변수로 두고 한 로봇이 다른 로봇을 관측한 시점의 두 자세를 팩터로 연결한다~\cite{dellaert2017}. 가우시안 신뢰 전파(GBP)는 이웃한 변수와 팩터 사이의 메시지 교환으로 각 자세를 추정한다~\cite{ortiz2021,hyperion,ceriola2026}.
+
+GBP를 구현한 뒤 변수 하나에 사전 분포와 거리 제곱 관측을 연결하여 G-solver와 결과를 비교하였다. 두 솔버의 첫 추정값은 같았다. 그런데 두 번째 반복부터는 직접 구현한 솔버에서만 추정값이 바뀌었다. 같은 관측식에서 서로 다른 결과를 얻은 이유를 확인하기 위해 두 솔버가 어느 위치에서 접선을 구하는지 비교하였다.
+
+로봇 5대의 경로를 하나의 그래프로 구성한 UTIAS 실험에서는 반복 도중 추정값이 발산하였다. 루프가 있는 그래프에서는 한 변수가 보낸 정보가 다른 경로를 거쳐 되돌아오며, 선형 문제에서도 변수 간 결합 강도에 따라 메시지가 발산할 수 있다~\cite{malioutov2006}. 비선형 문제에서는 자세를 얼마나 움직였는지에 따라 다음 반복의 자코비안도 달라진다. 이에 메시지의 변화량을 줄이는 방법과 자세의 이동량을 줄이는 방법을 각각 적용하고, 위치 오차와 공분산이 어떻게 변하는지 비교하였다.
+\section{배경 이론}
+\subsection{가우시안 신뢰 전파}
+전체 상태를 $\mathcal X$, 팩터 $f$에 연결된 상태를 $\mathcal X_f$라고 하자. 각 팩터는 예측값과 관측값의 차이를 잔차 $r_f$로 나타낸다. 관측 오차가 서로 독립이고 공분산이 $\Sigma_f$인 가우시안 분포를 따르면, 다음 비용을 최소화하여 상태를 추정할 수 있다.
+\begin{equation}
+\label{eq:objective}
+F(\mathcal X)=\tfrac12\sum_{f\in\mathcal F}
+r_f(\mathcal X_f)^\top\Sigma_f^{-1}r_f(\mathcal X_f).
+\end{equation}
+여기서 $\mathcal F$는 사전 정보(prior)를 나타내는 팩터를 포함한 전체 팩터 집합이다. 한 팩터에 연결된 변수의 증분을 벡터 $\delta$로 모으면 기준점에서의 잔차 $r_{f,0}$와 자코비안 $J_f$를 이용해 $r_f(\delta)\simeq r_{f,0}+J_f\delta$로 근사할 수 있다.
+이를 식~\eqref{eq:objective}의 해당 항에 대입하고 상수를 생략하면 $\tfrac12\delta^\top\Lambda_f\delta-\eta_f^\top\delta$를 얻는다. 이때 정보 행렬 $\Lambda_f$와 정보 벡터 $\eta_f$는 다음과 같다.
+\begin{equation}
+\label{eq:factor}
+\Lambda_f=J_f^\top\Sigma_f^{-1}J_f,\qquad
+\eta_f=-J_f^\top\Sigma_f^{-1}r_{f,0}.
+\end{equation}
+
+GBP는 각 메시지를 정보 행렬과 정보 벡터의 쌍 $m=(\Lambda,\eta)$으로 표현한다. 변수 $i$의 이웃 팩터 집합을 $\mathcal N(i)$라 하자. 이웃에서 받은 메시지를 결합한 \emph{belief}는 $i$의 주변 분포를 근사한다. 이 중 팩터 $f$가 보낸 정보를 제외하여 만든 분포를 $f$에 대한 \emph{cavity}라고 한다. 모든 메시지를 같은 좌표로 표현하면 두 분포의 정보쌍은 다음과 같다.
+\begin{equation}
+\label{eq:cavity}
+m_i^{\mathrm{bel}}=\sum_{g\in\mathcal N(i)}m_{g\to i},\qquad
+m_{i\to f}=m_i^{\mathrm{bel}}-m_{f\to i}.
+\end{equation}
+사전 정보를 변수에 직접 저장한 경우에도 이를 사전 팩터의 메시지로 간주하여 합에 포함한다.
+
+팩터 $f$는 식~\eqref{eq:factor}의 정보쌍에 수신 변수 $i$를 제외한 나머지 변수들의 cavity 정보를 더해 $(H,h)$를 구성한다. 나머지 변수들을 $j$로 묶어 주변화하면 슈어 보완(Schur complement)으로 $f$에서 $i$로 보낼 메시지를 얻는다.
+\begin{align}
+\label{eq:schur}
+\Lambda_{f\to i}&=H_{ii}-H_{ij}H_{jj}^{-1}H_{ji},\\
+\eta_{f\to i}&=h_i-H_{ij}H_{jj}^{-1}h_j.
+\end{align}
+변수 하나에만 연결된 팩터는 주변화할 변수가 없으므로 식~\eqref{eq:factor}의 정보쌍을 그대로 보낸다. 변수는 받은 메시지로 belief를 구성한 뒤 $\Lambda_i^{\mathrm{bel}}\delta_i=\eta_i^{\mathrm{bel}}$을 풀어 평균 증분을 구한다. 정보 행렬이 양의 정부호이면 그 역행렬이 현재 좌표에서의 공분산이다.
+
+\subsection{매니폴드의 접공간 연산}
+로봇의 자세는 위치와 회전을 함께 나타낸다. 평면 자세는 $\SE(2)$, 공간 자세는 $\SE(3)$의 원소로 표현한다. 자세를 갱신할 때에는 기준 자세 $\bar X$의 접공간에서 증분 $\delta$를 구한 뒤 이를 자세에 반영한다~\cite{hyperion}. 본 구현은 오른쪽에서 증분을 곱하는 규약을 사용한다.
+\begin{equation}
+\begin{aligned}
+\Retr_{\bar X}(\delta)&=\bar X\exp(\delta^\wedge),\\
+\Local_{\bar X}(X)&=\log(\bar X^{-1}X)^\vee.
+\end{aligned}
+\end{equation}
+$\Retr$는 증분을 자세에 반영하고 $\Local$은 두 자세의 차이를 증분 벡터로 나타낸다. $\wedge$와 $\vee$는 이 벡터와 리 대수의 행렬 표현 사이를 변환한다. 자코비안은 $\Retr_{\bar X}(\delta)$에 대한 잔차를 $\delta=0$에서 미분하여 계산한다.
+
+같은 자세를 가리키는 메시지도 기준 자세가 다르면 증분이 달라진다. 이전 기준 $\bar X_o$에서의 증분을 새 기준 $\bar X_n$의 증분으로 표현하면 $\delta_o\simeq a+T\delta_n$이다. 여기서 $a=\Local_{\bar X_o}(\bar X_n)$이고, $T$는 $\Local_{\bar X_o}(\Retr_{\bar X_n}(\delta_n))$을 $\delta_n=0$에서 미분한 자코비안이다. 이 관계를 이전 좌표의 2차 비용에 대입하면 새 좌표의 정보쌍을 얻는다.
+\begin{equation}
+\label{eq:rebase}
+\Lambda_n=T^\top\Lambda_oT,\qquad
+\eta_n=T^\top(\eta_o-\Lambda_o a).
+\end{equation}
+식~\eqref{eq:rebase}를 이용해 기준 자세를 통일한 뒤 메시지를 합산하거나 혼합한다. 자세를 갱신한 뒤에는 belief를 새 자세의 접공간으로 옮기고, 변환된 정보 행렬의 역행렬로 공분산을 구한다.
+
+\section{구현 및 실험 분석}
+솔버는 유클리드 공간과 $\SE(2)$, $\SE(3)$를 지원한다. Python에서 그래프를 구성하고 C++에서 메시지를 계산한다. UTIAS의 잔차와 자코비안은 C++로 구현하였으며, 스칼라 예제와 두 자세 예제에서는 Python 함수로 등록하였다.
+
+한 번의 동기식 반복(sweep)에서 모든 팩터는 직전 반복의 메시지로부터 새 메시지를 계산한다. 계산이 끝나면 메시지를 일괄 교체하고 각 변수의 belief와 자세를 갱신한다. 팩터별 메시지 계산과 변수별 갱신은 각각 OpenMP로 병렬화하였다.
+\subsection{선형화 지점에 따른 메시지의 변화}
+\label{sec:cavity}
+G-solver~\cite{ceriola2026}에 추가한 거리 제곱 팩터는 자신이 보낸 메시지를 제외한 cavity 평균에서 선형화한다. 직접 구현한 솔버는 직전 반복에서 갱신한 위치를 사용한다. 이 예제에서는 증분을 전부 반영하므로 이 위치가 belief 평균과 같다. 변수에서 팩터로 보낼 정보를 계산할 때는 두 솔버 모두 식~\eqref{eq:cavity}에 따라 해당 팩터의 메시지를 뺀다.
+
+원점에서 물체까지의 거리를 제곱해 관측하는 문제를 생각하자. 물체의 위치 $x$에 사전 분포 $\mathcal N(3/4,1)$을 두고, 관측 모델을 $h(x)=x^2$, 측정값을 $z=1$, 관측 오차의 분산을 $3/8$로 설정하였다. $s$에서 그은 접선이 측정값 $1$과 만나는 위치가 관측 메시지의 평균이다. 분산은 관측 오차의 분산을 접선 기울기 $2s$의 제곱으로 나눈 값이다.
+\begin{align}
+h(x)&\simeq 2sx-s^2,\notag\\
+\label{eq:square}
+m_{f\to x}&\propto \mathcal N\!\left(
+x;\frac{1+s^2}{2s},\frac{3}{32s^2}\right),\quad s\ne 0.
+\end{align}
+첫 번째 반복에서는 두 방법 모두 사전 평균 $s=0.75$에서 시작한다. 식~\eqref{eq:square}에 따르면 관측 메시지의 평균은 $25/24$, 분산은 $1/6$이다. 사전 분포와 관측 메시지의 분산이 각각 $1$과 $1/6$이므로, 두 평균에 가중치 $1$과 $6$을 주어 결합하면 다음과 같다.
+\begin{equation}
+\mu_1=\frac{0.75+6\cdot(25/24)}{1+6}=1,\qquad
+P_1=\frac{1}{1+6}=\frac17 .
+\end{equation}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{cavity_linearization.pdf}
+\caption{거리 제곱 모델의 2회차 선형화. cavity 기준은 $s=0.75$, belief 기준은 $s=1$이다. 각 접선과 관측값 $z=1$의 교점이 해당 관측 메시지의 평균이다.}
+\label{fig:cavity}
+\end{figure}
+
+두 번째 반복부터 선형화 지점이 달라진다(그림~\ref{fig:cavity}). 관측 팩터에 대한 cavity에는 사전 분포만 남으므로 그 평균은 계속 $0.75$이다. 따라서 관측 팩터는 매번 같은 메시지를 보내고, belief 평균은 $1$에 머문다.
+
+반면 첫 번째 반복에서 얻은 belief 평균 $s=1$에서 다시 선형화하면 관측 잔차는 $0$, 자코비안은 $2$가 된다. 이때 관측 메시지의 평균은 $1$, 분산은 $3/32$이다. 관측 잔차가 0이어도 사전 평균 $0.75$와 현재 위치 사이에는 차이가 남는다. 두 정보를 결합하면 평균은 $137/140\simeq0.978571$, 분산은 $3/35$가 된다.
+\begin{table}[t]
+\caption{거리 제곱 예제에서 선형화 지점에 따른 추정 결과}
+\label{tab:cavity}
+\centering
+\footnotesize
+\begin{tabular}{c rr rr}
+\toprule
+ & \multicolumn{2}{c}{cavity 선형화} & \multicolumn{2}{c}{belief 선형화} \\
+회차 & 평균 (m) & 분산 (m$^2$) & 평균 (m) & 분산 (m$^2$) \\
+\midrule
+1  & 1.000000 & 0.142857 & 1.000000 & 0.142857 \\
+2  & 1.000000 & 0.142857 & 0.978571 & 0.085714 \\
+3  & 1.000000 & 0.142857 & 0.977921 & 0.089171 \\
+10 & 1.000000 & 0.142857 & 0.977907 & 0.089281 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+belief 평균에서 선형화한 결과는 10회차에 $0.977907$로, GTSAM의 Gauss--Newton(GN) 결과와 소수점 여섯째 자리까지 일치하였다(표~\ref{tab:cavity}). 두 방법 모두 같은 위치에서 관측식을 선형화하고, 변수 하나에 대한 같은 2차 비용을 최소화하였다.
+
+스칼라 예제의 비선형 비용함수를 미분하면
+\begin{equation}
+F'(x)=(x-3/4)+\tfrac{16}{3}x(x^2-1)
+\end{equation}
+이다. $F'(1)=1/4$이므로 메시지가 일정해진 위치 $x=1$에서도 비용을 더 줄일 수 있다. 이 예제에서는 관측 팩터를 제외하면 사전 분포만 남는 구조가 선형화 지점을 고정하였다. 여러 관측 팩터가 연결된 변수에서는 다른 관측을 통해 cavity 평균도 바뀔 수 있다.
+
+\subsection{UTIAS 데이터셋을 이용한 협력 위치 추정}
+\label{sec:utias}
+UTIAS MR.CLAM Dataset 1에서 로봇 5대의 기준 궤적과 오도메트리 기록이 모두 존재하는 구간을 찾고, 그 시작점에서 2초 뒤부터 100초간의 기록을 사용하였다~\cite{mrclam}. 로봇 $i$의 $k$번째 자세 $X_{i,k}=(\mathbf p_{i,k},\theta_{i,k})\in\SE(2)$는 평면 위치와 진행 방향을 나타낸다. 각 로봇의 자세를 0.5초 간격으로 추정하였다. 로봇당 201개로, 전체 자세 변수는 1,005개이다.
+
+각 로봇의 첫 자세에는 기준 궤적의 시작 위치와 방향을 평균으로 하는 사전 분포를 두었다. 이후 자세의 초기값은 선속도와 각속도를 적분하여 구하였다. 로봇 간 관측은 시간상 가장 가까운 자세에 연결하였다. 랜드마크 관측은 로봇과 랜드마크의 각 쌍에 대해 0.5초 간격의 기준 시각마다 가장 가까운 측정값을 하나씩 선택하였다. 랜드마크 15개의 위치를 알고 있으므로 랜드마크 관측은 관측자의 자세 하나만 제약한다. 로봇 간 관측은 두 로봇의 자세를 함께 제약한다(표~\ref{tab:factors}).
+\begin{table}[t]
+\caption{UTIAS 전체 그래프에 포함된 팩터}
+\label{tab:factors}
+\centering
+\footnotesize
+\begin{tabular}{llr}
+\toprule
+팩터 & 연결 상태 & 개수 \\
+\midrule
+첫 자세 사전 분포 & 로봇의 첫 자세 (unary) & 5 \\
+오도메트리 & 같은 로봇의 연속 두 자세 (binary) & 1,000 \\
+랜드마크 관측 & 관측한 로봇의 자세 (unary) & 1,105 \\
+로봇 간 관측 & 관측자와 대상 로봇의 자세 (binary) & 434 \\
+\midrule
+합계 & & 2,544 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+두 종류의 상대 관측에는 같은 거리·방위각 모델을 사용하였다. 한 시점에서 관측 로봇의 위치를 $\mathbf p_i$, 관측 대상의 위치를 $\mathbf p_s$라 하고, $\mathbf p_s-\mathbf p_i=(\Delta x,\Delta y)^\top$로 두자. 측정 거리 $\rho$와 로봇의 진행 방향을 기준으로 측정한 방위각 $\beta$에 대한 잔차는 다음과 같다.
+\begin{equation}
+r_{\rho,\beta}=
+\begin{bmatrix}
+\sqrt{\Delta x^2+\Delta y^2}-\rho\\
+\wrap\!\left(\operatorname{atan2}(\Delta y,\Delta x)-\theta_i-\beta\right)
+\end{bmatrix}.
+\end{equation}
+$\wrap$은 각도 차이를 $[-\pi,\pi]$ 범위로 변환한다. 거리와 방위각의 측정 표준편차는 각각 $0.35\,\mathrm m$와 $2^\circ$로 설정하였다.
+
+로봇 5대의 전체 경로를 하나의 그래프로 구성하고, 같은 초기값에서 GBP와 GTSAM의 일괄 GN 최적화를 실행하였다. 두 솔버의 추정값을 표~\ref{tab:factors}의 팩터 2,544개에 대입해 식~\eqref{eq:objective}의 비용을 계산하였다. GBP 내부의 수치 안정화를 위한 약한 사전 정보는 평가 비용에서 제외하였다. 전체 $N=1{,}005$개 자세에서 기준 위치 $\mathbf p_{i,k}^{\mathrm{gt}}$와 추정 위치 사이의 평균 제곱근 오차(RMSE)를 구하였다.
+\begin{equation}
+\mathrm{RMSE}_{xy}=\sqrt{\frac{1}{N}\sum_{i,k}
+\left\|\mathbf p_{i,k}-\mathbf p_{i,k}^{\mathrm{gt}}\right\|_2^2}.
+\end{equation}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{utias_cost.pdf}
+\caption{UTIAS 전체 그래프의 비용 변화. 위는 첫 20회 동안의 비용을 로그 눈금으로 나타낸 결과이고, 아래는 두 GBP 방법이 최종 비용에 접근하는 구간을 확대한 결과이다. 원은 이후 모든 반복에서 비용이 최종값의 101\% 이하로 유지되는 첫 시점이다.}
+\label{fig:utias}
+\end{figure}
+
+먼저 GBP에서 새 메시지와 자세 증분을 그대로 반영하였다. 초기 비용은 $291{,}137.74$였으나 2,000회차에는 $2.02\times10^{14}$까지 증가했고, 위치 RMSE는 약 $1.48\times10^3\,\mathrm m$에 달했다. 같은 초기값에서 GN은 3회차에 비용이 $439.40$으로 감소하였다.
+
+그림~\ref{fig:utias}는 GBP에서 메시지 댐핑과 자세 증분 가중치를 각각 적용한 결과이다. 첫 반복에서 댐핑을 적용한 경우 비용이 $583{,}964.60$으로 증가했고, 증분을 절반만 반영한 경우 $199{,}401.88$로 감소했다. 두 경우 모두 2,000회차 비용은 $439.373802$, 위치 RMSE는 $0.060103\,\mathrm m$로 GN의 10회차 결과와 소수점 여섯째 자리까지 일치하였다. GN은 매번 전체 선형계를 풀기 때문에 GBP와 한 회당 연산량이 다르다.
+\begin{figure}[t]
+\centering
+\includegraphics[width=.92\columnwidth]{utias_trajectories.pdf}
+\caption{증분 가중치만 적용한 경우의 로봇별 최종 추정 궤적(실선), 기준 궤적(파선), 위치 RMSE. 두 궤적은 같은 데이터셋 좌표계에서 비교하였다.}
+\label{fig:trajectories}
+\end{figure}
+
+증분 가중치만 적용했을 때 위치 RMSE는 로봇 3에서 4.1\,cm로 가장 작았고 로봇 4에서 8.7\,cm로 가장 컸다(그림~\ref{fig:trajectories}).
+
+\subsection{메시지 댐핑과 자세 증분 가중치}
+그림~\ref{fig:utias}에서 $d=0.5$는 이전 메시지를 절반 남긴다는 뜻이고, $\alpha=0.5$는 자세 증분의 절반만 반영한다는 뜻이다.
+
+\textbf{팩터에서 보내는 메시지를 조절하는 경우.}
+메시지 댐핑(message damping)은 팩터가 같은 변수에 직전에 보낸 메시지와 새로 계산한 메시지를 섞는다~\cite{ortiz2021}. 이전 메시지를 식~\eqref{eq:rebase}에 따라 현재 접공간으로 옮긴 정보쌍을 $(\Lambda_o,\eta_o)$, 새 메시지를 $(\widehat\Lambda,\widehat\eta)$라 하자. 이전 메시지를 남기는 비율이 $d\in[0,1)$이면 변수에 전달하는 정보는
+\begin{equation}
+\label{eq:damp}
+\begin{aligned}
+\Lambda_{f\to i}&=(1-d)\widehat\Lambda+d\Lambda_o,\\
+\eta_{f\to i}&=(1-d)\widehat\eta+d\eta_o
+\end{aligned}
+\end{equation}
+이다. $d$는 belief를 구성하는 정보 행렬과 정보 벡터에 모두 작용한다.
+
+\textbf{변수의 자세 증분을 조절하는 경우.}
+증분 가중치(update weight) $\alpha$는 메시지를 합산하고 증분을 구한 다음 적용한다~\cite{hyperion}.
+\begin{equation}
+\label{eq:weight}
+\Lambda_i^{\mathrm{bel}}\delta_i=\eta_i^{\mathrm{bel}},\qquad
+X_i^+=\Retr_{X_i}(\alpha\delta_i),\quad 0<\alpha\le1 .
+\end{equation}
+같은 belief에서 구한 $\delta_i$는 $\alpha$와 무관하다. 공분산에도 $\alpha$를 직접 곱하지 않는다. 식~\eqref{eq:rebase}로 정보 행렬을 새 자세의 접공간에 옮긴 뒤 그 역행렬을 구한다.
+
+\textbf{첫 반복에서의 차이.}
+원점에 있는 변수에 이전 메시지 $(0,0)$과 새 메시지 $(1,2)$가 주어졌다고 하자. 다른 정보가 없으면 갱신한 위치는 $x^+=\alpha\eta/\Lambda$, 분산은 $P^+=1/\Lambda$이다.
+\[
+\begin{array}{c|c|cc}
+(d,\alpha)&(\Lambda,\eta)&x^+&P^+\\ \hline
+(0.5,1)&(0.5,1)&1/0.5=2&2\\
+(0,0.5)&(1,2)&0.5\cdot 2/1=1&1
+\end{array}
+\]
+댐핑을 적용한 첫 행에서는 $\eta$와 $\Lambda$가 모두 절반으로 줄어 그 비율은 그대로다. 위치는 2까지 이동하고 분산은 두 배가 된다. 둘째 행에서는 증분의 절반만 반영해 위치가 1까지 이동하고 분산은 1로 유지된다.
+
+\textbf{반복에 미치는 영향.}
+선형화 지점을 고정하면 댐핑은 메시지 갱신 함수 $g(m)$을 $dm+(1-d)g(m)$으로 바꾼다. 고정점에서 자코비안의 고윳값 $\lambda$는 $d+(1-d)\lambda$로 변한다. 예를 들어 $\lambda=-1.4$이면 오차가 부호를 바꾸며 커지지만 $d=0.5$를 적용하면 고윳값이 $-0.2$가 되어 진폭이 줄어든다. 실수 $\lambda>1$이면 댐핑 후에도 고윳값은 1보다 크다. 증분 가중치는 다음 선형화 지점을 바꾸는 방식으로 이후 메시지에 영향을 준다.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{se3_pose_uncertainty.pdf}
+\caption{두 자세를 연결한 $\SE(3)$ 실험. 왼쪽은 자세 B의 위치 오차, 오른쪽은 B의 위치 불확실성과 기준값의 절대 차이이다. 수평 점선은 허용 오차 $10^{-5}\,\mathrm m$를 나타낸다.}
+\label{fig:se3}
+\end{figure}
+
+\textbf{자세와 불확실성이 안정되는 시점.}
+$\SE(3)$ 자세 A에 사전 분포를 두고 A와 B를 상대 자세 팩터로 연결하였다. 두 자세의 위치 오차와 회전 오차가 각각 $10^{-5}\,\mathrm m$, $10^{-5}\,\mathrm{rad}$ 이내로 유지되는 시점을 80회 반복 동안 확인하였다.
+
+그림~\ref{fig:se3}에서 댐핑만 적용한 경우 2회차에 B의 위치 오차는 $3.66\times10^{-8}\,\mathrm m$까지 줄었다. 이때 위치 불확실성 $\sigma_B=\sqrt{\operatorname{tr}(\Sigma_{B,pp})}$는 0.485\,m로 기준값 0.299\,m와 차이가 컸다. $\Sigma_{B,pp}$는 B의 위치 공분산이다. 기준값은 A의 사전 공분산을 수반 행렬로 B의 좌표계에 옮기고 상대 관측 공분산을 더해 구하였다.
+
+댐핑을 적용하면 두 자세는 2회차부터 허용 오차를 만족했지만 $\sigma_B$와 기준값의 차이는 18회차에야 $10^{-5}\,\mathrm m$ 이내로 줄었다. 증분 가중치만 적용하면 순서가 뒤바뀌었다. 불확실성은 13회차, 두 자세는 17회차부터 기준을 만족하였다.
+\begin{table}[t]
+\caption{UTIAS에서 갱신 방법에 따른 GBP의 비용과 위치 오차}
+\label{tab:damping}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrr}
+\toprule
+평가 항목 & 댐핑만 적용 & 증분 가중치만 적용 & 동시 적용 \\
+\midrule
+$(d,\alpha)$ & $(0.5,1)$ & $(0,0.5)$ & $(0.5,0.5)$ \\
+1회차 비용 & 583,964.60 & 199,401.88 & 206,762.19 \\
+50회차 비용 & 3,155.32 & 5,529.46 & 2,785.60 \\
+100회차 비용 & 902.65 & 556.22 & 905.28 \\
+2,000회차 비용 & 439.373802 & 439.373802 & 439.373802 \\
+1\% 기준 도달 회차 & 256 & 145 & 254 \\
+위치 RMSE (m) & 0.060103 & 0.060103 & 0.060103 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{UTIAS에서의 비용 변화.}
+표~\ref{tab:damping}에서 50회차 비용은 두 방법을 함께 적용했을 때 가장 낮았다. 100회차에는 증분 가중치만 적용한 경우가 가장 낮았다. 비용이 다시 증가하는 구간을 고려하여 2,000회차 비용의 101\% 이하로 계속 유지되는 첫 회차를 ‘1\% 기준 도달 회차’로 정하였다. 증분 가중치만 적용하면 145회, 댐핑만 적용하면 256회, 두 방법을 함께 적용하면 254회가 걸렸다.
+
+\textbf{실험 조건과 해석 범위.}
+UTIAS 실험에서는 \path{util/problem_param.xml}의 설정을 사용하였다. \path{my_gbp/main.py}에서 OpenMP 스레드 8개로 단일 그래프를 풀었으며, \path{--eta-damping}과 \path{--update-weight}로 $d$와 $\alpha$를 지정하였다. 두 자세 실험에서는 매 반복에, UTIAS에서는 팩터별 재선형화 일정에 따라 댐핑을 적용하였다. UTIAS의 비용과 위치 오차만으로는 메시지 진동과 재선형화가 발산에 각각 얼마나 기여했는지 판단하기 어렵다.
+% 재현 경로: example/example, example/dampling, example/UTIAS data
+% UTIAS 설정: util/problem_param.xml, my_gbp/main.py (--eta-damping, --update-weight), gtsam/main.py
+
+\section{결론}
+거리 제곱 예제에서 cavity 평균은 사전 평균인 0.75에 고정되었다. 관측 팩터가 매번 같은 메시지를 보내면서 추정값은 1에 머물렀으나 $F'(1)=1/4$이므로 비용을 더 줄일 수 있었다. belief 평균에서 접선을 다시 구한 경우에는 GN과 같은 0.977907로 수렴하였다.
+
+메시지 댐핑은 정보 행렬과 정보 벡터를 함께 바꾸고, 증분 가중치는 두 값으로 계산한 자세 증분을 조절한다. 두 자세 실험에서 댐핑을 적용하자 자세 오차가 허용 범위에 들어온 뒤에도 불확실성이 안정되기까지 16회가 더 필요했다. UTIAS의 100초 구간에서는 두 방법 모두 최종 위치 RMSE가 6.01\,cm였다. 비용은 증분 가중치만 적용했을 때 145회차부터 1\% 기준을 만족하였다. 댐핑만 적용했을 때보다 111회 이른 시점이다.
+
+\begin{thebibliography}{00}
+\bibitem{dellaert2017}
+F. Dellaert and M. Kaess, \textquotedblleft Factor graphs for robot perception,\textquotedblright\ \emph{Found. Trends Robot.}, vol. 6, nos. 1--2, pp. 1--139, 2017, doi: \href{https://doi.org/10.1561/2300000043}{10.1561/2300000043}.
+
+\bibitem{ortiz2021}
+J. Ortiz, T. Evans, and A. J. Davison, \textquotedblleft A visual introduction to Gaussian belief propagation,\textquotedblright\ \emph{arXiv preprint arXiv:2107.02308}, 2021. [Online]. Available: \url{https://arxiv.org/abs/2107.02308}
+
+\bibitem{hyperion}
+D. Hug, I. Alzugaray, and M. Chli, \textquotedblleft Hyperion: A fast, versatile symbolic Gaussian belief propagation framework for continuous-time SLAM,\textquotedblright\ in \emph{Proc. Eur. Conf. Comput. Vis. (ECCV)}, 2024. [Online]. Available: \url{https://arxiv.org/abs/2407.07074}
+
+\bibitem{ceriola2026}
+D. Ceriola, S. Ferrari, L. Di Giammarino, L. Brizi, and G. Grisetti, \textquotedblleft Breaking time: A fully Gaussian framework for distributed and continuous-time SLAM,\textquotedblright\ \emph{arXiv preprint arXiv:2606.06250}, 2026. [Online]. Available: \url{https://arxiv.org/abs/2606.06250}
+
+\bibitem{malioutov2006}
+D. M. Malioutov, J. K. Johnson, and A. S. Willsky, \textquotedblleft Walk-sums and belief propagation in Gaussian graphical models,\textquotedblright\ \emph{J. Mach. Learn. Res.}, vol. 7, pp. 2031--2064, 2006.
+
+\bibitem{mrclam}
+K. Y. K. Leung, Y. Halpern, T. D. Barfoot, and H. H. T. Liu, \textquotedblleft The UTIAS multi-robot cooperative localization and mapping dataset,\textquotedblright\ \emph{Int. J. Robot. Res.}, vol. 30, no. 8, pp. 969--974, 2011, doi: \href{https://doi.org/10.1177/0278364911398404}{10.1177/0278364911398404}.
+\end{thebibliography}
+\end{document}

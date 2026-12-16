@@ -8,9 +8,44 @@ import numpy as np
 from _my_gbp_cpp import FactorGraph as NativeFactorGraph, Geometry, Options
 
 from .factor import Factor
-from .manifold import Euclidean, SE2
+from .manifold import Euclidean, Manifold, SE2
 from .utils.save_history import save_history
 from .variable_node import VariableNode
+
+
+def _huber_threshold(loss, mahalanobis_threshold):
+    if loss is None or loss == "none":
+        return None
+    if loss == "huber":
+        return float(mahalanobis_threshold)
+    raise ValueError("Factor loss must be None, 'none', or 'huber'")
+
+
+def _factor_callbacks(variables, meas_fn, measurement, jac_fn, args):
+    if not callable(jac_fn):
+        raise ValueError("The C++ solver requires an analytic Jacobian (jac_fn)")
+    if not callable(meas_fn):
+        raise TypeError("meas_fn must be callable")
+    flat_input = all(isinstance(variable.manifold, Euclidean) for variable in variables)
+    observed = np.asarray(measurement, dtype=float).reshape(-1).copy()
+    dofs = sum(variable.dofs for variable in variables)
+
+    def callback_input(states):
+        if flat_input:
+            return np.concatenate([state.ravel() for state in states])
+        return tuple(states)
+
+    def residual(states):
+        prediction = np.asarray(meas_fn(callback_input(states), *args), dtype=float).reshape(-1)
+        if prediction.shape != observed.shape:
+            raise ValueError("Measurement prediction must match the observed dimension")
+        return prediction - observed
+
+    def derivative(states):
+        jac = np.asarray(jac_fn(callback_input(states), *args), dtype=float)
+        return jac.reshape(observed.size, dofs) if jac.ndim < 2 else jac
+
+    return residual, derivative
 
 
 class FactorGraph(NativeFactorGraph):
@@ -80,27 +115,27 @@ class FactorGraph(NativeFactorGraph):
         """Use initial_cov to seed new edges separately from the fixed prior."""
         manifold = Euclidean(dofs) if manifold is None else manifold
         if isinstance(manifold, Euclidean):
-            geometry = Geometry.Euclidean
+            native_model = (Geometry.Euclidean, dofs)
             mean = np.zeros((dofs, 1)) if prior_mean is None else np.asarray(prior_mean, float).reshape(dofs, 1)
-        elif isinstance(manifold, SE2):
-            geometry = Geometry.SE2
+        elif isinstance(manifold, (SE2, Manifold)):
             if prior_mean is None:
-                raise ValueError("prior_mean is required for SE(2)")
+                raise ValueError("prior_mean is required when supplying a manifold state")
+            native_model = (Geometry.SE2, dofs) if isinstance(manifold, SE2) else (manifold,)
             mean = np.asarray(prior_mean, dtype=float)
         else:
-            raise TypeError("The C++ solver supports Euclidean and SE(2) variables")
+            raise TypeError("Use Euclidean, SE2, or a registered C++ Manifold")
         if manifold.tangent_dim != dofs:
             raise ValueError("dofs must match the manifold's tangent dimension")
         covariance = np.eye(dofs) * weak_std**2 if prior_cov is None else np.asarray(prior_cov, dtype=float)
         initial_cov = None if initial_cov is None else np.asarray(initial_cov, dtype=float)
-        variable_id = self._add_variable(geometry, dofs, mean, covariance, initial_cov)
+        variable_id = self._add_variable(*native_model, mean, covariance, initial_cov)
         self._manifolds[variable_id] = manifold
         return VariableNode(self, variable_id)
 
     def prune_before(self, first_variable_id):
         """Remove older variables and their incident factors, keeping the other messages."""
         for factor_id in self._prune_before(first_variable_id):
-            del self._callbacks[factor_id]
+            self._callbacks.pop(factor_id, None)
         self._manifolds = {
             variable_id: manifold for variable_id, manifold in self._manifolds.items()
             if variable_id >= first_variable_id
@@ -108,41 +143,77 @@ class FactorGraph(NativeFactorGraph):
 
     def add_factor(self, variables, meas_fn, measurement, noise_cov, jacobian="analytic",
                    jac_fn=None, loss=None, mahalanobis_threshold=2, args=()):
-        """Register a measurement and its analytic Jacobian in variable tangent order."""
+        """Register an analytic factor with an optional Huber loss on its whitened residual norm."""
         if jacobian != "analytic" or not callable(jac_fn):
             raise ValueError("The C++ solver requires an analytic Jacobian (jac_fn)")
         if not callable(meas_fn):
             raise TypeError("meas_fn must be callable")
 
         variables = list(variables)
-        if any(not isinstance(variable, VariableNode) or variable._graph is not self for variable in variables):
-            raise ValueError("Factor variables must belong to the graph")
-        flat_input = all(isinstance(variable.manifold, Euclidean) for variable in variables)
-        observed = np.asarray(measurement, dtype=float).reshape(-1).copy()
-        dofs = sum(variable.dofs for variable in variables)
-
-        def callback_input(states):
-            if flat_input:
-                return np.concatenate([state.ravel() for state in states])
-            return tuple(states)
-
-        def residual(states):
-            prediction = np.asarray(meas_fn(callback_input(states), *args), dtype=float).reshape(-1)
-            if prediction.shape != observed.shape:
-                raise ValueError("Measurement prediction must match the observed dimension")
-            return prediction - observed
-
-        def derivative(states):
-            jac = np.asarray(jac_fn(callback_input(states), *args), dtype=float)
-            return jac.reshape(observed.size, dofs) if jac.ndim < 2 else jac
+        native_variables = [self._native_variable(variable) for variable in variables]
+        residual, derivative = _factor_callbacks(variables, meas_fn, measurement, jac_fn, args)
 
         # Keep user callbacks visible to Python's garbage collector even when they capture the graph.
         residual_ref, derivative_ref = ref(residual), ref(derivative)
-        native_variables = [self._variable(variable.variableID) for variable in variables]
         factor_id = self._add_factor(native_variables, np.asarray(noise_cov, dtype=float),
                                      lambda states: residual_ref()(states),
-                                     lambda states: derivative_ref()(states))
+                                     lambda states: derivative_ref()(states),
+                                     _huber_threshold(loss, mahalanobis_threshold))
         self._callbacks[factor_id] = (residual, derivative)
+        return Factor(self, factor_id)
+
+    def _native_variable(self, variable):
+        if not isinstance(variable, VariableNode) or variable._graph is not self:
+            raise ValueError("Factor variables must belong to the graph")
+        return self._variable(variable.variableID)
+
+    def add_pose_prior(self, variable, measurement, noise_cov, *, loss=None, mahalanobis_threshold=2):
+        """Add a native SE(2) prior with a covariance in the measured pose's frame."""
+        factor_id = self._add_pose_prior(self._native_variable(variable), np.asarray(measurement, dtype=float),
+                                         np.asarray(noise_cov, dtype=float), _huber_threshold(loss, mahalanobis_threshold))
+        return Factor(self, factor_id)
+
+    def add_odometry(self, first, second, measurement, noise_cov, *, loss=None, mahalanobis_threshold=2):
+        """Add a native SE(2) relative-pose measurement from first to second."""
+        factor_id = self._add_odometry(self._native_variable(first), self._native_variable(second),
+                                       np.asarray(measurement, dtype=float), np.asarray(noise_cov, dtype=float),
+                                       _huber_threshold(loss, mahalanobis_threshold))
+        return Factor(self, factor_id)
+
+    def add_se3_prior(self, variable, measurement, noise_cov, *, loss=None, mahalanobis_threshold=2):
+        """Add an SE(3) prior with covariance ordered as translation then rotation."""
+        factor_id = self._add_se3_prior(
+            self._native_variable(variable), np.asarray(measurement, dtype=float),
+            np.asarray(noise_cov, dtype=float), _huber_threshold(loss, mahalanobis_threshold),
+        )
+        return Factor(self, factor_id)
+
+    def add_se3_between(self, first, second, measurement, noise_cov, *, loss=None, mahalanobis_threshold=2):
+        """Measure first^-1 @ second with covariance ordered as translation then rotation."""
+        factor_id = self._add_se3_between(
+            self._native_variable(first), self._native_variable(second), np.asarray(measurement, dtype=float),
+            np.asarray(noise_cov, dtype=float), _huber_threshold(loss, mahalanobis_threshold),
+        )
+        return Factor(self, factor_id)
+
+    def add_landmark_observation(self, observer, landmark_xy, measurement, noise_cov, *,
+                                 loss=None, mahalanobis_threshold=2):
+        """Add a native range-bearing observation of a fixed landmark, in metres and radians."""
+        factor_id = self._add_landmark_observation(
+            self._native_variable(observer), np.asarray(landmark_xy, dtype=float),
+            np.asarray(measurement, dtype=float), np.asarray(noise_cov, dtype=float),
+            _huber_threshold(loss, mahalanobis_threshold),
+        )
+        return Factor(self, factor_id)
+
+    def add_robot_observation(self, observer, target, measurement, noise_cov, *,
+                              loss=None, mahalanobis_threshold=2):
+        """Add a native SE(2) range-bearing observation of another robot."""
+        factor_id = self._add_robot_observation(
+            self._native_variable(observer), self._native_variable(target),
+            np.asarray(measurement, dtype=float), np.asarray(noise_cov, dtype=float),
+            _huber_threshold(loss, mahalanobis_threshold),
+        )
         return Factor(self, factor_id)
 
     def get_states(self):
@@ -161,15 +232,13 @@ class FactorGraph(NativeFactorGraph):
         return change < tol, change
 
     def synchronous_iteration(self, local_relin=True, robustify=False, *, update_weight=1.0):
-        if robustify:
-            raise NotImplementedError("Robust loss updates are not implemented")
+        """Run one sweep using the loss configured on each factor."""
+        # The legacy robustify argument is retained for callers. Each factor selects its own loss.
         super().synchronous_iteration(local_relin, update_weight)
 
     def solve(self, max_iters=200, tol=1e-6, local_relin=True, robustify=False,
               monitoring=False, history=False, history_path=None):
         """Run until the belief step is smaller than tol, preserving the CSV history format."""
-        if robustify:
-            raise NotImplementedError("Robust loss updates are not implemented")
         if monitoring:
             print("Solving factor graph with", self.n_var_nodes, "variables and", self.n_factor_nodes, "factors")
 

@@ -4,7 +4,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from solver.my_gbp_cpp import FactorGraph
+from solver.GaBP_solver import FactorGraph
 
 
 INITIAL_MEAN = 0.75

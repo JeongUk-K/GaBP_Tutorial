@@ -18,8 +18,8 @@ import gabp
 import gsolver
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from utias_data import (
-    ROBOT_IDS, Observation, RobotData, checked_covariance, initial_pose,
+from util.utias_data import (
+    ROBOT_IDS, UTIASData, checked_covariance, initial_pose,
     integrate_odometry, load_dataset,
 )
 
@@ -37,16 +37,15 @@ class GraphResult:
 @dataclass
 class GraphBuilder:
     result: GraphResult
-    robots: dict[int, RobotData]
-    observations: list[list[Observation]]
+    data: UTIASData
     state_covariance: np.ndarray
     robot_prior_covariance: np.ndarray
     odometry_covariance: np.ndarray
 
-    def add_step(self, step, *, connect_odometry=True):
+    def add_step(self, step):
         """현재 시각의 변수 노드를 등록한 뒤 팩터를 연결한다."""
         motions = self._add_pose_variables(step)
-        self._add_pose_factors(step, motions, connect_odometry=connect_odometry)
+        self._add_pose_factors(step, motions)
         self._add_observation_factors(step)
 
     def add_all_steps(self):
@@ -59,7 +58,7 @@ class GraphBuilder:
         result = self.result
         timestamp = result.timestamps[step]
         motions = {}
-        for robot_id, data in self.robots.items():
+        for robot_id, data in self.data.robots.items():
             states = result.robot_states[robot_id]
             # 첫 자세는 보간한 GT로 시작하고, 이후에는 직전 추정값에 오도메트리를 합성한다.
             if step == 0:
@@ -77,8 +76,8 @@ class GraphBuilder:
             states.append(node)
         return motions
 
-    def _add_pose_factors(self, step, motions, *, connect_odometry):
-        """첫 자세에 사전 제약을 걸고, 윈도 안의 연속 자세를 오도메트리로 연결한다."""
+    def _add_pose_factors(self, step, motions):
+        """첫 자세에 사전 제약을 걸고, 연속 자세를 오도메트리로 연결한다."""
         result = self.result
         for robot_id, states in result.robot_states.items():
             owner = ROBOT_IDS.index(robot_id)
@@ -88,7 +87,7 @@ class GraphBuilder:
                     f"prior_r{robot_id}", current.mu.pose, self.robot_prior_covariance,
                 )
                 result.graph.add_factor(owner, prior, current)
-            elif connect_odometry:
+            else:
                 odometry = gsolver.SE3PoseVelPoseVel(
                     f"odom_r{robot_id}_{step}", motions[robot_id], self.odometry_covariance,
                 )
@@ -97,7 +96,7 @@ class GraphBuilder:
     def _add_observation_factors(self, step):
         """관측 대상이 로봇인지 랜드마크인지에 따라 팩터의 연결점을 정한다."""
         result = self.result
-        for observation in self.observations[step]:
+        for observation in self.data.observations[step]:
             robot_id, subject = observation.robot_id, observation.subject
             owner = ROBOT_IDS.index(robot_id)
             observer = result.robot_states[robot_id][step]
@@ -150,12 +149,16 @@ def prepare_graph(dataset_dir, *, start_time, duration, odom_dt, landmark_dt,
         graph, data.timestamps, {robot_id: [] for robot_id in data.robots}, data.landmarks, data.observation_counts,
     )
     return GraphBuilder(
-        result, data.robots, data.observations, state_covariance, robot_prior_covariance, odometry_covariance,
+        result, data, state_covariance, robot_prior_covariance, odometry_covariance,
     )
 
 
-def build_graph(dataset_dir, **parameters):
+def build_full_graph(dataset_dir, **parameters):
     """배치 실행에 사용할 전체 로봇 변수 노드와 팩터를 구성한다."""
     builder = prepare_graph(dataset_dir, **parameters)
     builder.add_all_steps()
-    return builder.result
+    return builder
+
+
+def build_graph(dataset_dir, **parameters):
+    return build_full_graph(dataset_dir, **parameters).result

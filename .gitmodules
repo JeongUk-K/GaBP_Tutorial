@@ -4,3 +4,6 @@
 [submodule "solver/gtsam"]
 	path = solver/gtsam
 	url = https://github.com/borglab/gtsam.git
+[submodule "solver/GaBP_solver"]
+	path = solver/GaBP_solver
+	url = https://github.com/JeongUk-K/GaBP_solver.git

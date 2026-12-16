@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from solver.my_gbp_cpp.manifold import SE2
+from solver.GaBP_solver.manifold import SE2
 
 
 SE2_MANIFOLD = SE2()

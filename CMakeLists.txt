@@ -11,10 +11,10 @@ set(GSOLVER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/solver/gsolver" CACHE PATH "
 add_subdirectory("${GSOLVER_SOURCE_DIR}" gsolver EXCLUDE_FROM_ALL)
 
 add_library(gabp_factors STATIC
-    src/factors/range_factor.cpp
-    src/factors/ramge_bearing_factor.cpp
-    src/factors/landmark_range_bearing_factor.cpp
-    src/factors/landmark_squared_range_factor.cpp
+    src/gsolver/factors/range_factor.cpp
+    src/gsolver/factors/ramge_bearing_factor.cpp
+    src/gsolver/factors/landmark_range_bearing_factor.cpp
+    src/gsolver/factors/landmark_squared_range_factor.cpp
 )
 target_compile_features(gabp_factors PUBLIC cxx_std_17)
 target_include_directories(gabp_factors
@@ -23,7 +23,7 @@ target_include_directories(gabp_factors
 )
 target_link_libraries(gabp_factors PUBLIC gsolver::gsolver)
 
-add_library(gabp_multirobot_graph STATIC src/multirobot/MultiRobotGraph.cpp)
+add_library(gabp_multirobot_graph STATIC src/gsolver/multirobot/MultiRobotGraph.cpp)
 target_compile_features(gabp_multirobot_graph PUBLIC cxx_std_17)
 target_include_directories(gabp_multirobot_graph PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(gabp_multirobot_graph PUBLIC gsolver::gsolver)
